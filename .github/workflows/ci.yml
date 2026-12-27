@@ -332,6 +332,7 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Install Nix
@@ -359,9 +360,14 @@ jobs:
       - name: Export Nix package closure
         if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         run: |
+          set -euo pipefail
+          base_ver=$(python3 -c 'import tomllib; print(tomllib.load(open("oplus-connect-gui/Cargo.toml", "rb"))["package"]["version"])')
+          pkgver="${base_ver}.r$(git rev-list --count HEAD).g$(git rev-parse --short=7 HEAD)"
+          archive="oplus-connect-${pkgver}-nix-x86_64.nar.zst"
+          rm -rf nix-artifact
           mkdir -p nix-artifact
-          nix-store --export $(nix-store -qR result) | zstd -T0 > nix-artifact/oplus-connect-nix-x86_64.nar.zst
-          (cd nix-artifact && sha256sum oplus-connect-nix-x86_64.nar.zst > SHA256SUMS)
+          nix-store --export $(nix-store -qR result) | zstd -T0 > "nix-artifact/${archive}"
+          (cd nix-artifact && sha256sum -- "${archive}" > SHA256SUMS)
 
       - name: Upload Nix package
         if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
@@ -369,7 +375,7 @@ jobs:
         with:
           name: oplus-connect-nix-x86_64-${{ github.sha }}
           path: |
-            nix-artifact/oplus-connect-nix-x86_64.nar.zst
+            nix-artifact/*.nar.zst
             nix-artifact/SHA256SUMS
           if-no-files-found: error
           overwrite: true
@@ -388,6 +394,7 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Prepare iDroid work directory
@@ -679,9 +686,14 @@ jobs:
           "$RCODESIGN_BIN" sign "$APP_DIR"
           "$RCODESIGN_BIN" print-signature-info "${APP_DIR}/Contents/MacOS/oplus-connect-gui" || true
 
+          base_ver=$(python3 -c 'import tomllib; print(tomllib.load(open("oplus-connect-gui/Cargo.toml", "rb"))["package"]["version"])')
+          pkgver="${base_ver}.r$(git rev-list --count HEAD).g$(git rev-parse --short=7 HEAD)"
+          archive="oplus-connect-${pkgver}-macos-arm64.tar.gz"
+
+          rm -rf release-macos
           mkdir -p release-macos
-          tar -czf "release-macos/oplus-connect-macos-arm64.tar.gz" -C dist "OPLUS Connect.app"
-          (cd release-macos && sha256sum oplus-connect-macos-arm64.tar.gz > SHA256SUMS)
+          tar -czf "release-macos/${archive}" -C dist "OPLUS Connect.app"
+          (cd release-macos && sha256sum -- "${archive}" > SHA256SUMS)
           ls -lh release-macos/
 
       - name: Upload macOS package
@@ -690,7 +702,7 @@ jobs:
         with:
           name: oplus-connect-macos-arm64-${{ github.sha }}
           path: |
-            release-macos/oplus-connect-macos-arm64.tar.gz
+            release-macos/*.tar.gz
             release-macos/SHA256SUMS
           if-no-files-found: error
           overwrite: true
