@@ -1122,14 +1122,22 @@ async fn handle_client(
             }
         },
         ("GET", "/notifications") => {
-            let notifs = state.notifications.read().await.clone();
+            let notifs = state
+                .notifications
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
             let response = ApiResponse::success(serde_json::json!({
                 "notifications": notifs,
             }));
             (200, serde_json::to_string(&response).unwrap())
         }
         ("POST", "/notifications/clear") => {
-            state.notifications.write().await.clear();
+            state
+                .notifications
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
             let response = ApiResponse::ok();
             (200, serde_json::to_string(&response).unwrap())
         }

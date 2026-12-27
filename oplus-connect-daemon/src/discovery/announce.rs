@@ -499,22 +499,30 @@ impl Announcer {
                     last_announce = Some(Instant::now());
                 }
 
-                if last_senseless.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
-                    let interfaces = crate::net_utils::private_ipv4_interfaces();
-                    self.senseless_once(&interfaces);
+                let senseless_due =
+                    last_senseless.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+                let manual_requested = state
+                    .as_ref()
+                    .is_some_and(|state| state.take_discovery_request());
+                let due_periodic = state.is_some()
+                    && last_query.is_none_or(|t| t.elapsed() >= DISCOVERY_QUERY_INTERVAL);
+                let due_manual = state.is_some()
+                    && manual_requested
+                    && last_query.is_none_or(|t| t.elapsed() >= DISCOVERY_MANUAL_COOLDOWN);
+                // Senseless and SDP query share the same loop-local network view.
+                let interfaces = (senseless_due || due_periodic || due_manual)
+                    .then(crate::net_utils::private_ipv4_interfaces);
+
+                if senseless_due {
+                    self.senseless_once(interfaces.as_deref().unwrap_or_default());
                     last_senseless = Some(Instant::now());
                 }
 
                 if let Some(state) = state.as_ref() {
-                    let manual_requested = state.take_discovery_request();
-                    let due_periodic =
-                        last_query.is_none_or(|t| t.elapsed() >= DISCOVERY_QUERY_INTERVAL);
-                    let due_manual = manual_requested
-                        && last_query.is_none_or(|t| t.elapsed() >= DISCOVERY_MANUAL_COOLDOWN);
                     if due_periodic || due_manual {
-                        let interfaces = crate::net_utils::private_ipv4_interfaces();
+                        let interfaces = interfaces.as_deref().unwrap_or_default();
                         local_ips = interfaces.iter().map(|iface| iface.addr).collect();
-                        self.query_once_on(&interfaces);
+                        self.query_once_on(interfaces);
                         last_query = Some(Instant::now());
                     }
                     if last_prune.elapsed() >= Duration::from_secs(2) {

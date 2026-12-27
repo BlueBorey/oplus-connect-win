@@ -110,7 +110,7 @@ pub struct AppState {
     discovery_requested: Arc<AtomicBool>,
     pub active_device_id: Arc<RwLock<Option<String>>>,
     pub event_sender: broadcast::Sender<String>,
-    pub notifications: Arc<RwLock<Vec<NotificationItem>>>,
+    pub notifications: Arc<Mutex<Vec<NotificationItem>>>,
     pub clipboard_history: Arc<RwLock<Vec<ClipboardItem>>>,
     pub last_remote_clipboard: Arc<RwLock<Option<String>>>,
     // Drain callbacks in arrival order so a local echo follows its remote entry.
@@ -142,7 +142,7 @@ impl AppState {
             discovery_requested: Arc::new(AtomicBool::new(false)),
             active_device_id: Arc::new(RwLock::new(None)),
             event_sender,
-            notifications: Arc::new(RwLock::new(Vec::new())),
+            notifications: Arc::new(Mutex::new(Vec::new())),
             clipboard_history: Arc::new(RwLock::new(Vec::new())),
             last_remote_clipboard: Arc::new(RwLock::new(None)),
             pending_clipboard: Arc::new(Mutex::new(None)),
@@ -257,8 +257,11 @@ impl AppState {
     }
 
     pub async fn upsert_device(&self, device: DeviceInfo) {
-        let mut devs = self.devices.write().await;
         let id = device.device_id.to_ascii_uppercase();
+        // Serialize registration with delayed cleanup and data-session attach.
+        let _sessions = self.device_sessions.write().await;
+        self.pending_removals.write().await.remove(&id);
+        let mut devs = self.devices.write().await;
         let active_id = devs.is_empty().then(|| id.clone());
         devs.insert(id, device);
         drop(devs);
@@ -335,7 +338,7 @@ impl AppState {
     /// cancels it. A handshake that never opens a data channel is cleaned up.
     pub async fn schedule_device_removal(&self, device_id: &str, delay: std::time::Duration) {
         let device_id = device_id.to_ascii_uppercase();
-        let sessions = self.device_sessions.read().await;
+        let sessions = self.device_sessions.write().await;
         if sessions.contains_key(&device_id) {
             return;
         }
@@ -348,7 +351,7 @@ impl AppState {
         let state = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
-            let sessions = state.device_sessions.read().await;
+            let sessions = state.device_sessions.write().await;
             if sessions.contains_key(&device_id) {
                 return;
             }
@@ -359,6 +362,7 @@ impl AppState {
             pending.remove(&device_id);
             drop(pending);
             state.finish_disconnect(&device_id).await;
+            drop(sessions);
         });
     }
 
@@ -437,18 +441,18 @@ impl AppState {
                             icon,
                             timestamp,
                         };
-                        let notifs_lock = self.notifications.clone();
-                        tokio::spawn(async move {
-                            let mut notifs = notifs_lock.write().await;
-                            if let Some(pos) = notifs.iter().position(|n| n.key == item.key) {
-                                notifs[pos] = item;
-                            } else {
-                                notifs.insert(0, item);
-                                if notifs.len() > 100 {
-                                    notifs.truncate(100);
-                                }
+                        let mut notifs = self
+                            .notifications
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if let Some(pos) = notifs.iter().position(|n| n.key == item.key) {
+                            notifs[pos] = item;
+                        } else {
+                            notifs.insert(0, item);
+                            if notifs.len() > 100 {
+                                notifs.truncate(100);
                             }
-                        });
+                        }
                     }
                 }
             }
@@ -456,12 +460,10 @@ impl AppState {
                 if let Some(data) = val.get("data")
                     && let Some(key) = data.get("key").and_then(|v| v.as_str())
                 {
-                    let key = key.to_string();
-                    let notifs_lock = self.notifications.clone();
-                    tokio::spawn(async move {
-                        let mut notifs = notifs_lock.write().await;
-                        notifs.retain(|n| n.key != key);
-                    });
+                    self.notifications
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .retain(|n| n.key != key);
                 }
             }
             "clipboard_callback" => self.queue_clipboard_event(&val),
@@ -647,6 +649,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn new_registration_cancels_stale_cleanup_and_is_not_removed() {
+        let state = AppState::new();
+        let mut events = state.event_sender.subscribe();
+        let mut device = DeviceInfo {
+            device_id: "C77C702EC021".into(),
+            device_name: "一加 15T".into(),
+            device_model: "2B1488".into(),
+            device_type: "phone".into(),
+            brand: String::new(),
+            os_version: String::new(),
+            battery: 90,
+            is_charging: false,
+            connect_type: "wifi".into(),
+            ip_address: Some("192.168.2.181".into()),
+            is_connected: true,
+            last_seen: 1,
+        };
+        state.upsert_device(device.clone()).await;
+        state
+            .schedule_device_removal("C77C702EC021", tokio::time::Duration::from_millis(30))
+            .await;
+        device.device_name = "一加 15T (reconnected)".into();
+        device.last_seen = 2;
+        state.upsert_device(device).await;
+
+        tokio::time::sleep(tokio::time::Duration::from_millis(80)).await;
+        let devices = state.devices.read().await;
+        assert_eq!(devices.len(), 1);
+        assert_eq!(
+            devices["C77C702EC021"].device_name,
+            "一加 15T (reconnected)"
+        );
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn notification_delete_is_visible_before_broadcast_returns() {
+        let state = AppState::new();
+        let add = serde_json::json!({
+            "event": "notification_callback",
+            "data": {
+                "key": "test_notif_1",
+                "label": "TestApp",
+                "title": "Hello",
+                "content": "World",
+                "timestamp": 1234567890,
+            }
+        });
+        state.broadcast_event(&add.to_string());
+        tokio::task::yield_now().await;
+        assert_eq!(
+            state
+                .notifications
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len(),
+            1
+        );
+
+        let delete = serde_json::json!({
+            "event": "notification_deleted",
+            "data": { "key": "test_notif_1" }
+        });
+        state.broadcast_event(&delete.to_string());
+        assert!(
+            state
+                .notifications
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
     async fn notification_events_update_state() {
         let state = AppState::new();
         let notif_evt = serde_json::json!({
@@ -663,7 +742,10 @@ mod tests {
         state.broadcast_event(&notif_evt.to_string());
         tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
-        let notifs = state.notifications.read().await;
+        let notifs = state
+            .notifications
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         assert_eq!(notifs.len(), 1);
         assert_eq!(notifs[0].key, "test_notif_1");
         assert_eq!(notifs[0].title, "Hello");
@@ -679,7 +761,10 @@ mod tests {
         state.broadcast_event(&del_evt.to_string());
         tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
-        let notifs = state.notifications.read().await;
+        let notifs = state
+            .notifications
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         assert_eq!(notifs.len(), 0);
     }
 
