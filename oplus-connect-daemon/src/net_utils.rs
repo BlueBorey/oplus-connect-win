@@ -16,7 +16,12 @@ pub fn config_dir() -> PathBuf {
     {
         home.join("Library").join("Application Support")
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        if let Some(d) = std::env::var_os("LOCALAPPDATA").filter(|d| !d.is_empty()) { return PathBuf::from(d); }
+        home.join(".config")
+    }
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
     {
         home.join(".config")
     }
@@ -99,7 +104,11 @@ pub fn hostname() -> String {
         }
         "Mac".to_string()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        std::env::var("COMPUTERNAME").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Windows PC".to_string())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         "PC".to_string()
     }
@@ -145,7 +154,13 @@ pub fn local_device_id() -> String {
             "pc_macos_000000000000".to_string()
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        let raw = Command::new("reg").args(["query", r"HKLM\SOFTWARE\Microsoft\Cryptography", "/v", "MachineGuid"]).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        let hex: String = raw.lines().find(|l| l.contains("MachineGuid")).and_then(|l| l.split_whitespace().last()).unwrap_or("").chars().filter(|c| c.is_ascii_hexdigit()).map(|c| c.to_ascii_lowercase()).collect();
+        if hex.len() >= 12 { format!("pc_{}", &hex[..12]) } else { "pc_windows_000000".to_string() }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         "pc_000000000000".to_string()
     }
@@ -281,7 +296,19 @@ pub fn local_ip_for(peer_ip: Option<&str>) -> Option<String> {
                 .map(|iface| (iface.addr, iface.prefix, iface.addr.to_string()))
                 .collect()
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            let output = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", "Get-NetIPAddress -AddressFamily IPv4 | ForEach-Object { \"$($_.IPAddress)/$($_.PrefixLength)\" }"]).output().ok()?;
+            let text = String::from_utf8_lossy(&output.stdout);
+            let mut list = Vec::new();
+            for line in text.lines() {
+                let Some((a, pr)) = line.trim().split_once('/') else { continue };
+                let (Ok(addr), Ok(prefix)) = (a.parse::<Ipv4Addr>(), pr.parse::<u8>()) else { continue };
+                if !addr.is_loopback() && addr.is_private() { list.push((addr, prefix, a.to_string())); }
+            }
+            list
+        }
+        #[cfg(all(not(target_os = "macos"), not(windows)))]
         {
             let output = Command::new("ip")
                 .args(["-4", "-o", "addr", "show"])
@@ -378,7 +405,7 @@ pub fn private_interface_ips() -> Vec<Ipv4Addr> {
     }
     #[cfg(windows)]
     {
-        Vec::new()
+        windows_private_ipv4_interfaces().into_iter().map(|i| i.addr).collect()
     }
 }
 
