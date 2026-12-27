@@ -106,7 +106,7 @@ pub fn hostname() -> String {
     }
     #[cfg(windows)]
     {
-        std::env::var("COMPUTERNAME").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Windows PC".to_string())
+        std::env::var("COMPUTERNAME").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).or_else(|| Command::new("hostname").output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty())).unwrap_or_else(|| "Windows PC".to_string())
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
@@ -298,7 +298,7 @@ pub fn local_ip_for(peer_ip: Option<&str>) -> Option<String> {
         }
         #[cfg(windows)]
         {
-            let output = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", "Get-NetIPAddress -AddressFamily IPv4 | ForEach-Object { \"$($_.IPAddress)/$($_.PrefixLength)\" }"]).output().ok()?;
+            let output = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", "Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.InterfaceAlias -notmatch 'vEthernet|WSL|Hyper-V|Loopback|Bluetooth|Clash|Mihomo|Meta|Wintun|Tailscale|ZeroTier' } | Sort-Object { if ($_.InterfaceAlias -match 'WLAN|Wi-Fi') { 0 } else { 1 } } | ForEach-Object { \"$($_.IPAddress)/$($_.PrefixLength)\" }"]).output().ok()?;
             let text = String::from_utf8_lossy(&output.stdout);
             let mut list = Vec::new();
             for line in text.lines() {
@@ -489,7 +489,7 @@ fn windows_private_ipv4_interfaces() -> Vec<PrivateIpv4Interface> {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "Get-NetIPAddress -AddressFamily IPv4 | ForEach-Object { \"$($_.IPAddress)/$($_.PrefixLength)\" }",
+            "Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.InterfaceAlias -notmatch 'vEthernet|WSL|Hyper-V|Loopback|Bluetooth|Clash|Mihomo|Meta|Wintun|Tailscale|ZeroTier' } | Sort-Object { if ($_.InterfaceAlias -match 'WLAN|Wi-Fi') { 0 } else { 1 } } | ForEach-Object { \"$($_.IPAddress)/$($_.PrefixLength)\" }",
         ])
         .output()
         .ok();
@@ -616,7 +616,7 @@ fn windows_private_broadcast_ips() -> Vec<Ipv4Addr> {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "Get-NetIPAddress -AddressFamily IPv4 | ForEach-Object { \"$($_.IPAddress)/$($_.PrefixLength)\" }",
+            "Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.InterfaceAlias -notmatch 'vEthernet|WSL|Hyper-V|Loopback|Bluetooth|Clash|Mihomo|Meta|Wintun|Tailscale|ZeroTier' } | Sort-Object { if ($_.InterfaceAlias -match 'WLAN|Wi-Fi') { 0 } else { 1 } } | ForEach-Object { \"$($_.IPAddress)/$($_.PrefixLength)\" }",
         ])
         .output()
         .ok();
