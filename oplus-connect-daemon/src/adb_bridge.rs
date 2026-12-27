@@ -238,11 +238,12 @@ pub fn onboard_usb_device(usb_serial: Option<&str>, oppo_device_id: Option<&str>
             if st == "device" && !s.contains(':') { Some(s.to_string()) } else { None }
         }).next().ok_or_else(|| "no USB-attached Android device found; plug in USB first".to_string())?,
     };
+    let android_id = run_adb(&cfg.adb_path, &["-s", &serial, "shell", "settings", "get", "secure", "android_id"])?;
+    let model = run_adb(&cfg.adb_path, &["-s", &serial, "shell", "getprop", "ro.product.model"]).ok();
     let _ = run_adb(&cfg.adb_path, &["-s", &serial, "shell", "settings", "put", "global", "adb_wifi_enabled", "0"])?;
     let port_str = cfg.fixed_tcp_port.to_string();
     let _ = run_adb(&cfg.adb_path, &["-s", &serial, "tcpip", &port_str])?;
-    let android_id = run_adb(&cfg.adb_path, &["-s", &serial, "shell", "settings", "get", "secure", "android_id"])?;
-    let model = run_adb(&cfg.adb_path, &["-s", &serial, "shell", "getprop", "ro.product.model"]).ok();
+    let _ = run_adb(&cfg.adb_path, &["-s", &serial, "wait-for-device"]);
     let android_hash = sha256_upper_hex(&android_id);
     let dev = TrustedAdbDevice {
         oppo_device_id: oppo_device_id.map(|s| s.trim().to_ascii_uppercase()),
@@ -251,8 +252,9 @@ pub fn onboard_usb_device(usb_serial: Option<&str>, oppo_device_id: Option<&str>
         model,
         last_ip: None,
     };
+    let mut dev = dev;
     if let Some(ex) = cfg.devices.iter_mut().find(|d| d.android_id_sha256.as_deref() == Some(android_hash.as_str())
-        || (dev.oppo_device_id.is_some() && d.oppo_device_id == dev.oppo_device_id)) { *ex = dev.clone(); }
+        || (dev.oppo_device_id.is_some() && d.oppo_device_id == dev.oppo_device_id)) { if dev.last_ip.is_none() { dev.last_ip = ex.last_ip.clone(); } *ex = dev.clone(); }
     else { cfg.devices.push(dev.clone()); }
     save_config(&config_path(), &cfg).map_err(|e| format!("failed to save adb-bridge.json: {e}"))?;
     Ok(dev)
