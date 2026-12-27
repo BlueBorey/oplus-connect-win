@@ -1,0 +1,112 @@
+name: Setup Arch Linux build environment
+description: Prepare builder user, optionally verify Rust formatting, install build dependencies from PKGBUILD, compute cache keys, and restore Cargo downloads.
+
+inputs:
+  check-fmt:
+    description: Run cargo fmt --check on GUI and daemon before installing native dependencies.
+    required: false
+    default: 'false'
+  lock-hash:
+    description: Hash of Cargo lockfiles used for the shared Cargo downloads cache key.
+    required: true
+
+outputs:
+  rustc:
+    description: SHA-256 hash of rustc --version --verbose.
+    value: ${{ steps.cache-keys.outputs.rustc }}
+  native:
+    description: SHA-256 hash of gcc version and installed native package versions.
+    value: ${{ steps.cache-keys.outputs.native }}
+  cargo-downloads-hit:
+    description: Whether the Cargo downloads cache was an exact hit.
+    value: ${{ steps.cargo-downloads.outputs.cache-hit }}
+  cargo-downloads-primary-key:
+    description: Primary cache key for Cargo downloads.
+    value: ${{ steps.cargo-downloads.outputs.cache-primary-key }}
+
+runs:
+  using: composite
+  steps:
+    - name: Prepare unprivileged builder
+      shell: bash
+      run: |
+        set -euo pipefail
+        useradd --create-home --shell /bin/bash builder
+        chown -R builder:builder "$GITHUB_WORKSPACE"
+
+    - name: Check formatting
+      if: inputs.check-fmt == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo -u builder env HOME=/home/builder cargo fmt --manifest-path oplus-connect-gui/Cargo.toml -- --check
+        sudo -u builder env HOME=/home/builder cargo fmt --manifest-path oplus-connect-daemon/Cargo.toml -- --check
+
+    - name: Resolve and install build dependencies
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo -u builder env HOME=/home/builder bash -c \
+          'source PKGBUILD && printf "%s\n" "${depends[@]}" "${makedepends[@]}"' \
+          > "$RUNNER_TEMP/dependencies"
+
+        mapfile -t all_deps < <(grep -xE '^[[:alnum:]@._+\-]+$' "$RUNNER_TEMP/dependencies" | sort -u)
+        if ((${#all_deps[@]} == 0)); then
+          echo 'no package dependencies were resolved' >&2
+          exit 1
+        fi
+
+        build_deps=()
+        for pkg in "${all_deps[@]}"; do
+          # git and cargo are already installed; iproute2 and xdg-desktop-portal are runtime-only.
+          case "$pkg" in
+            git|cargo|iproute2|xdg-desktop-portal) continue ;;
+          esac
+          build_deps+=("$pkg")
+        done
+        if ((${#build_deps[@]} == 0)); then
+          echo 'no build dependencies remained after filtering' >&2
+          exit 1
+        fi
+
+        printf '%s\n' "${build_deps[@]}" > "$RUNNER_TEMP/build-dependencies"
+        pacman -S --needed --noconfirm "${build_deps[@]}"
+
+    - name: Compute cache keys
+      id: cache-keys
+      shell: bash
+      run: |
+        set -euo pipefail
+        mapfile -t build_deps < "$RUNNER_TEMP/build-dependencies"
+        rustc_hash=$(rustc --version --verbose | sha256sum | cut -d ' ' -f1)
+        native_hash=$({
+          gcc --version
+          for pkg in "${build_deps[@]}"; do
+            if info=$(pacman -Qi "$pkg" 2>/dev/null); then
+              awk '/^(Name|Version)[[:space:]]*:/ { print }' <<< "$info"
+            fi
+          done
+        } | sha256sum | cut -d ' ' -f1)
+        {
+          echo "rustc=$rustc_hash"
+          echo "native=$native_hash"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Restore Cargo downloads
+      id: cargo-downloads
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          /home/builder/.cargo/registry/index
+          /home/builder/.cargo/registry/cache
+          /home/builder/.cargo/git/db
+        key: ${{ runner.os }}-arch-cargo-v2-${{ inputs.lock-hash }}
+        restore-keys: |
+          ${{ runner.os }}-arch-cargo-v2-
+
+    - name: Fix Cargo cache ownership
+      shell: bash
+      run: |
+        set -euo pipefail
+        install -d -o builder -g builder /home/builder/.cargo
+        chown -R builder:builder /home/builder/.cargo

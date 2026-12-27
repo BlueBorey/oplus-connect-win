@@ -2,7 +2,11 @@ name: CI
 
 on:
   push:
+    branches:
+      - main
   pull_request:
+    paths-ignore:
+      - 'docs/**'
   workflow_dispatch:
 
 permissions:
@@ -16,6 +20,7 @@ jobs:
   test:
     name: Test (Arch Linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     container: archlinux:base-devel
     defaults:
       run:
@@ -35,83 +40,22 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Prepare unprivileged builder
-        run: |
-          useradd --create-home --shell /bin/bash builder
-          chown -R builder:builder "$GITHUB_WORKSPACE"
-
-      - name: Check formatting
-        run: |
-          sudo -u builder env HOME=/home/builder cargo fmt --manifest-path oplus-connect-gui/Cargo.toml -- --check
-          sudo -u builder env HOME=/home/builder cargo fmt --manifest-path oplus-connect-daemon/Cargo.toml -- --check
-
-      - name: Resolve package dependencies
-        run: |
-          sudo -u builder env HOME=/home/builder bash -c \
-            'source PKGBUILD && printf "%s\n" "${depends[@]}" "${makedepends[@]}"' \
-            > "$RUNNER_TEMP/dependencies"
-
-      - name: Install package dependencies
-        run: |
-          mapfile -t dependencies < <(grep -xE '^[[:alnum:]@._+\-]+$' "$RUNNER_TEMP/dependencies" | sort -u)
-          if ((${#dependencies[@]} == 0)); then
-            echo 'no package dependencies were resolved' >&2
-            exit 1
-          fi
-          pacman -S --needed --noconfirm "${dependencies[@]}"
-
-      - name: Compute cache keys
-        id: cache-keys
-        env:
-          LOCK_HASH: ${{ hashFiles('oplus-connect-gui/Cargo.lock', 'oplus-connect-daemon/Cargo.lock') }}
-          DEPS_HASH: ${{ hashFiles('oplus-connect-gui/Cargo.toml', 'oplus-connect-gui/Cargo.lock', 'oplus-connect-daemon/Cargo.toml', 'oplus-connect-daemon/Cargo.lock') }}
-        run: |
-          mapfile -t dependencies < <(grep -xE '^[[:alnum:]@._+\-]+$' "$RUNNER_TEMP/dependencies" | sort -u)
-          rustc_hash=$(rustc --version --verbose | sha256sum | cut -d ' ' -f1)
-          native_hash=$({
-            gcc --version
-            for pkg in "${dependencies[@]}"; do
-              case "$pkg" in
-                git|cargo|iproute2|xdg-desktop-portal) continue ;;
-              esac
-              if info=$(pacman -Qi "$pkg" 2>/dev/null); then
-                awk '/^(Name|Version)[[:space:]]*:/ { print }' <<< "$info"
-              fi
-            done
-          } | sha256sum | cut -d ' ' -f1)
-          {
-            echo "lock=$LOCK_HASH"
-            echo "deps=$DEPS_HASH"
-            echo "rustc=$rustc_hash"
-            echo "native=$native_hash"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Restore Cargo downloads
-        id: cargo-downloads
-        uses: actions/cache/restore@v6
+      - name: Setup Arch build environment
+        id: arch
+        uses: ./.github/actions/setup-arch
         with:
-          path: |
-            /home/builder/.cargo/registry/index
-            /home/builder/.cargo/registry/cache
-            /home/builder/.cargo/git/db
-          key: ${{ runner.os }}-arch-cargo-v2-${{ steps.cache-keys.outputs.lock }}
-          restore-keys: |
-            ${{ runner.os }}-arch-cargo-v2-
-
-      - name: Fix Cargo cache ownership
-        run: |
-          install -d -o builder -g builder /home/builder/.cargo
-          chown -R builder:builder /home/builder/.cargo
+          check-fmt: 'true'
+          lock-hash: ${{ hashFiles('oplus-connect-gui/Cargo.lock', 'oplus-connect-daemon/Cargo.lock') }}
 
       - name: Restore test artifacts
         id: cargo-test
         uses: actions/cache/restore@v6
         with:
           path: target
-          key: ${{ runner.os }}-arch-test-target-v2-${{ steps.cache-keys.outputs.rustc }}-${{ steps.cache-keys.outputs.native }}-${{ steps.cache-keys.outputs.deps }}
+          key: ${{ runner.os }}-arch-test-target-v2-${{ steps.arch.outputs.rustc }}-${{ steps.arch.outputs.native }}-${{ hashFiles('oplus-connect-gui/Cargo.toml', 'oplus-connect-gui/Cargo.lock', 'oplus-connect-daemon/Cargo.toml', 'oplus-connect-daemon/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-arch-test-target-v2-${{ steps.cache-keys.outputs.rustc }}-${{ steps.cache-keys.outputs.native }}-
-            ${{ runner.os }}-arch-test-target-v2-${{ steps.cache-keys.outputs.rustc }}-
+            ${{ runner.os }}-arch-test-target-v2-${{ steps.arch.outputs.rustc }}-${{ steps.arch.outputs.native }}-
+            ${{ runner.os }}-arch-test-target-v2-${{ steps.arch.outputs.rustc }}-
 
       - name: Fix test cache ownership
         run: |
@@ -140,17 +84,17 @@ jobs:
             cargo test --locked --manifest-path oplus-connect-daemon/Cargo.toml
 
       - name: Save Cargo downloads
-        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.cargo-downloads.outputs.cache-hit != 'true'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.arch.outputs.cargo-downloads-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: |
             /home/builder/.cargo/registry/index
             /home/builder/.cargo/registry/cache
             /home/builder/.cargo/git/db
-          key: ${{ steps.cargo-downloads.outputs.cache-primary-key }}
+          key: ${{ steps.arch.outputs.cargo-downloads-primary-key }}
 
       - name: Prune test artifacts before caching
-        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.cargo-test.outputs.cache-hit != 'true'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.cargo-test.outputs.cache-hit != 'true'
         run: |
           sudo -u builder env HOME=/home/builder \
             cargo clean --target-dir "$GITHUB_WORKSPACE/target" \
@@ -162,7 +106,7 @@ jobs:
               -p oplus-connect-daemon
 
       - name: Save test artifacts
-        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.cargo-test.outputs.cache-hit != 'true'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.cargo-test.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: target
@@ -171,6 +115,7 @@ jobs:
   build:
     name: Build package (Arch Linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     container: archlinux:base-devel
     defaults:
       run:
@@ -201,68 +146,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Prepare unprivileged builder
-        run: |
-          useradd --create-home --shell /bin/bash builder
-          chown -R builder:builder "$GITHUB_WORKSPACE"
-
-      - name: Resolve package dependencies
-        run: |
-          sudo -u builder env HOME=/home/builder bash -c \
-            'source PKGBUILD && printf "%s\n" "${depends[@]}" "${makedepends[@]}"' \
-            > "$RUNNER_TEMP/dependencies"
-
-      - name: Install package dependencies
-        run: |
-          mapfile -t dependencies < <(grep -xE '^[[:alnum:]@._+\-]+$' "$RUNNER_TEMP/dependencies" | sort -u)
-          if ((${#dependencies[@]} == 0)); then
-            echo 'no package dependencies were resolved' >&2
-            exit 1
-          fi
-          pacman -S --needed --noconfirm "${dependencies[@]}"
-
-      - name: Compute cache keys
-        id: cache-keys
-        env:
-          LOCK_HASH: ${{ hashFiles('oplus-connect-gui/Cargo.lock', 'oplus-connect-daemon/Cargo.lock') }}
-          GUI_DEPS_HASH: ${{ hashFiles('oplus-connect-gui/Cargo.toml', 'oplus-connect-gui/Cargo.lock', 'oplus-connect-daemon/Cargo.toml') }}
-        run: |
-          mapfile -t dependencies < <(grep -xE '^[[:alnum:]@._+\-]+$' "$RUNNER_TEMP/dependencies" | sort -u)
-          rustc_hash=$(rustc --version --verbose | sha256sum | cut -d ' ' -f1)
-          native_hash=$({
-            gcc --version
-            for pkg in "${dependencies[@]}"; do
-              case "$pkg" in
-                git|cargo|iproute2|xdg-desktop-portal) continue ;;
-              esac
-              if info=$(pacman -Qi "$pkg" 2>/dev/null); then
-                awk '/^(Name|Version)[[:space:]]*:/ { print }' <<< "$info"
-              fi
-            done
-          } | sha256sum | cut -d ' ' -f1)
-          {
-            echo "lock=$LOCK_HASH"
-            echo "gui_deps=$GUI_DEPS_HASH"
-            echo "rustc=$rustc_hash"
-            echo "native=$native_hash"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Restore Cargo downloads
-        id: cargo-downloads
-        uses: actions/cache/restore@v6
+      - name: Setup Arch build environment
+        id: arch
+        uses: ./.github/actions/setup-arch
         with:
-          path: |
-            /home/builder/.cargo/registry/index
-            /home/builder/.cargo/registry/cache
-            /home/builder/.cargo/git/db
-          key: ${{ runner.os }}-arch-cargo-v2-${{ steps.cache-keys.outputs.lock }}
-          restore-keys: |
-            ${{ runner.os }}-arch-cargo-v2-
-
-      - name: Fix Cargo cache ownership
-        run: |
-          install -d -o builder -g builder /home/builder/.cargo
-          chown -R builder:builder /home/builder/.cargo
+          lock-hash: ${{ hashFiles('oplus-connect-gui/Cargo.lock', 'oplus-connect-daemon/Cargo.lock') }}
 
       - name: Fetch package sources
         run: |
@@ -276,10 +164,10 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: src/target
-          key: ${{ runner.os }}-arch-build-target-v2-${{ steps.cache-keys.outputs.rustc }}-${{ steps.cache-keys.outputs.native }}-${{ steps.cache-keys.outputs.gui_deps }}
+          key: ${{ runner.os }}-arch-build-target-v2-${{ steps.arch.outputs.rustc }}-${{ steps.arch.outputs.native }}-${{ hashFiles('oplus-connect-gui/Cargo.toml', 'oplus-connect-gui/Cargo.lock', 'oplus-connect-daemon/Cargo.toml') }}
           restore-keys: |
-            ${{ runner.os }}-arch-build-target-v2-${{ steps.cache-keys.outputs.rustc }}-${{ steps.cache-keys.outputs.native }}-
-            ${{ runner.os }}-arch-build-target-v2-${{ steps.cache-keys.outputs.rustc }}-
+            ${{ runner.os }}-arch-build-target-v2-${{ steps.arch.outputs.rustc }}-${{ steps.arch.outputs.native }}-
+            ${{ runner.os }}-arch-build-target-v2-${{ steps.arch.outputs.rustc }}-
 
       - name: Fix build cache ownership
         run: |
@@ -311,7 +199,7 @@ jobs:
           overwrite: true
 
       - name: Prune compiled artifacts before caching
-        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.cargo-build.outputs.cache-hit != 'true'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.cargo-build.outputs.cache-hit != 'true'
         run: |
           sudo -u builder env HOME=/home/builder \
             cargo clean --release --target-dir "$GITHUB_WORKSPACE/src/target" \
@@ -319,7 +207,7 @@ jobs:
               -p oplus-connect-gui -p oplus-connect-daemon
 
       - name: Save compiled artifacts
-        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.cargo-build.outputs.cache-hit != 'true'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.cargo-build.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: src/target
@@ -328,6 +216,7 @@ jobs:
   nix:
     name: Check & build (Nix flake)
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - name: Check out source
         uses: actions/checkout@v7
@@ -346,7 +235,7 @@ jobs:
           primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.lock') }}-${{ hashFiles('flake.nix', 'oplus-connect-gui/Cargo.lock') }}
           restore-prefixes-first-match: nix-${{ runner.os }}-${{ hashFiles('flake.lock') }}-
           gc-max-store-size-linux: 4G
-          save: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+          save: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
 
       - name: Check Nix formatting
         run: nix fmt -- --check flake.nix nix/nixos-module.nix
@@ -354,19 +243,19 @@ jobs:
       - name: Check and build Nix flake
         run: nix flake check --print-build-logs
 
-      - name: Build Nix package
-        run: nix build .# --print-build-logs
-
       - name: Export Nix package closure
         if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         run: |
           set -euo pipefail
+          nix build .# --print-build-logs
           base_ver=$(python3 -c 'import tomllib; print(tomllib.load(open("oplus-connect-gui/Cargo.toml", "rb"))["package"]["version"])')
           pkgver="${base_ver}.r$(git rev-list --count HEAD).g$(git rev-parse --short=7 HEAD)"
           archive="oplus-connect-${pkgver}-nix-x86_64.nar.zst"
           rm -rf nix-artifact
           mkdir -p nix-artifact
-          nix-store --export $(nix-store -qR result) | zstd -T0 > "nix-artifact/${archive}"
+          closure=$(nix-store -qR result)
+          readarray -t closure_paths <<< "$closure"
+          nix-store --export "${closure_paths[@]}" | zstd -T0 -15 > "nix-artifact/${archive}"
           (cd nix-artifact && sha256sum -- "${archive}" > SHA256SUMS)
 
       - name: Upload Nix package
@@ -383,7 +272,7 @@ jobs:
   macos:
     name: Build package (macOS arm64)
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 55
+    timeout-minutes: 60
     env:
       IDROID_WORK_DIR: /tmp/idroid-work
       IDROID_ROOT: /tmp/idroid-work/root
@@ -453,7 +342,7 @@ jobs:
           du -sh "$IDROID_ROOT" "$IDROID_WORK_DIR/host"
 
       - name: Save iDroid macOS environment
-        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.idroid-env.outputs.cache-hit != 'true'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.idroid-env.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: |
@@ -528,25 +417,13 @@ jobs:
           install -m 0755 "$RCODESIGN_SRC" "$RUNNER_TEMP/rcodesign/rcodesign"
 
       - name: Save Rust toolchain and rcodesign
-        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.rust-tools.outputs.cache-hit != 'true'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.rust-tools.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: |
             /tmp/idroid-work/root/opt/rust
             ${{ runner.temp }}/rcodesign
           key: ${{ steps.rust-tools.outputs.cache-primary-key }}
-
-      - name: Compute cache keys
-        id: cache-keys
-        shell: bash
-        env:
-          LOCK_HASH: ${{ hashFiles('oplus-connect-gui/Cargo.lock', 'oplus-connect-daemon/Cargo.lock') }}
-          DEPS_HASH: ${{ hashFiles('oplus-connect-gui/Cargo.toml', 'oplus-connect-gui/Cargo.lock', 'oplus-connect-daemon/Cargo.toml', 'oplus-connect-daemon/Cargo.lock') }}
-        run: |
-          {
-            echo "lock=${LOCK_HASH}"
-            echo "deps=${DEPS_HASH}"
-          } >> "$GITHUB_OUTPUT"
 
       - name: Restore Cargo downloads
         id: cargo-downloads
@@ -557,7 +434,7 @@ jobs:
             /tmp/idroid-work/root/work/cargo-home/registry/cache
             /tmp/idroid-work/root/work/cargo-home/registry/src
             /tmp/idroid-work/root/work/cargo-home/git/db
-          key: macos-idroid-cargo-v2-${{ steps.cache-keys.outputs.lock }}
+          key: macos-idroid-cargo-v2-${{ hashFiles('oplus-connect-gui/Cargo.lock') }}
           restore-keys: |
             macos-idroid-cargo-v2-
 
@@ -571,7 +448,7 @@ jobs:
           mkdir -p "$CARGO_HOME"
           if command -v cargo >/dev/null 2>&1; then
             cargo --version
-            cargo fetch --locked --manifest-path oplus-connect-gui/Cargo.toml || \
+            cargo fetch --locked --target aarch64-apple-darwin --manifest-path oplus-connect-gui/Cargo.toml || \
               echo "Host cargo pre-fetch failed; guest will fetch via idroid-dns."
           else
             echo "Host cargo not found; guest will fetch via idroid-dns."
@@ -582,18 +459,21 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: target-macos
-          key: macos-idroid-target-v2-release-${{ steps.rust-meta.outputs.version }}-${{ steps.cache-keys.outputs.deps }}
+          key: macos-idroid-target-v2-release-${{ steps.rust-meta.outputs.version }}-${{ hashFiles('oplus-connect-gui/Cargo.toml', 'oplus-connect-gui/Cargo.lock', 'oplus-connect-daemon/Cargo.toml') }}
           restore-keys: |
             macos-idroid-target-v2-release-${{ steps.rust-meta.outputs.version }}-
 
       - name: Build oplus-connect-gui inside macOS guest (ikernel)
         shell: bash
+        env:
+          PRUNE_TARGET: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.cargo-target.outputs.cache-hit != 'true' && '1' || '0' }}
         run: |
           set -euo pipefail
-          cat <<'EOF' > "$IDROID_ROOT/work/build-macos.sh"
-          #!/bin/bash
-          set -euo pipefail
-
+          {
+            echo '#!/bin/bash'
+            echo 'set -euo pipefail'
+            printf 'PRUNE_TARGET=%q\n' "$PRUNE_TARGET"
+            cat <<'EOF'
           export PATH="/opt/rust/bin:${PATH}"
           export TMPDIR="/tmp"
           export CARGO_HOME="/work/cargo-home"
@@ -611,10 +491,19 @@ jobs:
           cargo build --release --locked \
             --manifest-path /work/workspace/oplus-connect-gui/Cargo.toml
 
-          BIN="/work/workspace/target-macos/release/oplus-connect-gui"
+          mkdir -p /work/workspace/dist-bin
+          BIN="/work/workspace/dist-bin/oplus-connect-gui"
+          cp /work/workspace/target-macos/release/oplus-connect-gui "$BIN"
           ls -lh "$BIN"
           /usr/bin/file "$BIN"
           otool -l "$BIN" | grep -A 6 LC_BUILD_VERSION || true
+
+          if [ "$PRUNE_TARGET" = "1" ]; then
+            cargo clean --frozen --release \
+              --target-dir /work/workspace/target-macos \
+              --manifest-path /work/workspace/oplus-connect-gui/Cargo.toml \
+              -p oplus-connect-gui -p oplus-connect-daemon
+          fi
 
           mkdir -p /work/workspace/dist-icon
           TMP_ICON="$(mktemp -d)"
@@ -643,6 +532,7 @@ jobs:
             rm -f /work/workspace/dist-icon/AppIcon.icns
           fi
           EOF
+          } > "$IDROID_ROOT/work/build-macos.sh"
           chmod +x "$IDROID_ROOT/work/build-macos.sh"
 
           "$IDROID_RUNNER" \
@@ -655,7 +545,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          BIN="target-macos/release/oplus-connect-gui"
+          BIN="dist-bin/oplus-connect-gui"
           test -f "$BIN"
 
           ICNS_PATH="dist-icon/AppIcon.icns"
@@ -708,7 +598,7 @@ jobs:
           overwrite: true
 
       - name: Save Cargo downloads
-        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.cargo-downloads.outputs.cache-hit != 'true'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.cargo-downloads.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: |
@@ -718,18 +608,8 @@ jobs:
             /tmp/idroid-work/root/work/cargo-home/git/db
           key: ${{ steps.cargo-downloads.outputs.cache-primary-key }}
 
-      - name: Prune compiled artifacts before caching
-        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.cargo-target.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          if command -v cargo >/dev/null 2>&1; then
-            cargo clean --release --target-dir "$GITHUB_WORKSPACE/target-macos" \
-              --manifest-path oplus-connect-gui/Cargo.toml \
-              -p oplus-connect-gui -p oplus-connect-daemon || true
-          fi
-
       - name: Save compiled artifacts
-        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.cargo-target.outputs.cache-hit != 'true'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.cargo-target.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: target-macos
@@ -740,6 +620,7 @@ jobs:
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     needs: [test, build, nix, macos]
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       contents: write
       actions: write
@@ -803,7 +684,7 @@ jobs:
             -f sha="$GITHUB_SHA" -F force=true --silent
 
       - name: Prune superseded caches
-        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         continue-on-error: true
         shell: bash
         env:
