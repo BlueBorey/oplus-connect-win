@@ -1,3 +1,4 @@
+pub mod adb_bridge;
 pub mod cast;
 pub mod clipboard;
 pub mod discovery;

@@ -483,7 +483,21 @@ fn notify_received(files: &[String], dest_dir: &str) {
                     .show();
             });
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        let _ = std::thread::Builder::new()
+            .name("oplus-file-notify".into())
+            .spawn(move || {
+                crate::panta::show_desktop_notification(
+                    "oplus-file-received",
+                    "OPLUS Connect",
+                    &summary,
+                    &body,
+                    None,
+                );
+            });
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = (summary, body);
     }

@@ -263,8 +263,13 @@ impl AppState {
         self.pending_removals.write().await.remove(&id);
         let mut devs = self.devices.write().await;
         let active_id = devs.is_empty().then(|| id.clone());
+        let adb_ip = if device.is_connected { device.ip_address.clone() } else { None };
+        let adb_id = id.clone();
         devs.insert(id, device);
         drop(devs);
+        if let Some(ip) = adb_ip {
+            crate::adb_bridge::notify_device_connected(&adb_id, &ip);
+        }
 
         if let Some(id) = active_id {
             *self.active_device_id.write().await = Some(id);

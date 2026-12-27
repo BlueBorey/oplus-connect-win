@@ -17,6 +17,18 @@ async fn main() -> Result<(), Error> {
         .finish();
     tracing::subscriber::set_global_default(subscriber)?;
 
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--onboard-adb") {
+        let usb = args.get(2).map(String::as_str);
+        let oppo_id = args.get(3).map(String::as_str);
+        match oplus_connect_daemon::adb_bridge::onboard_usb_device(usb, oppo_id) {
+            Ok(dev) => {
+                println!("{}", serde_json::to_string_pretty(&dev)?);
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
     let state = AppState::new();
     #[cfg(unix)]
     let directory = RuntimeDir::new()?;
