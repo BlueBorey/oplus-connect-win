@@ -265,7 +265,7 @@ mod tests {
     use super::*;
     #[test]
     fn private_lan_ipv4_filter_works() {
-        assert!(is_private_lan_ipv4("10.163.40.3"));
+        assert!(is_private_lan_ipv4("10.0.0.5"));
         assert!(is_private_lan_ipv4("192.168.1.50"));
         assert!(!is_private_lan_ipv4("127.0.0.1"));
         assert!(!is_private_lan_ipv4("8.8.8.8"));
@@ -276,7 +276,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("adb-bridge.json");
         let mut cfg = AdbBridgeConfig::default();
-        cfg.devices.push(TrustedAdbDevice { oppo_device_id: Some("7E13CD8E76FF".into()), android_id_sha256: Some("AA".into()), usb_serial: Some("4d78905a".into()), model: Some("PMA110".into()), last_ip: Some("10.163.40.3".into()) });
+        cfg.devices.push(TrustedAdbDevice { oppo_device_id: Some("DEVICE_SERIAL_PLACEHOLDER".into()), android_id_sha256: Some("AA".into()), usb_serial: Some("USB_SERIAL_PLACEHOLDER".into()), model: Some("TEST_MODEL".into()), last_ip: Some("10.0.0.5".into()) });
         save_config(&path, &cfg).unwrap();
         let loaded: AdbBridgeConfig = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(loaded.fixed_tcp_port, 45555);
