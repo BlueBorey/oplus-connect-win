@@ -30,6 +30,11 @@ async fn main() -> Result<(), Error> {
         }
     }
     let state = AppState::new();
+    #[cfg(windows)]
+    {
+        oplus_connect_daemon::win_tray::spawn_tray(state.clone());
+        oplus_connect_daemon::win_media_toast::spawn_phone_media_watcher(state.clone());
+    }
     #[cfg(unix)]
     let directory = RuntimeDir::new()?;
     #[cfg(unix)]
