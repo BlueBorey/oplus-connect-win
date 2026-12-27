@@ -274,10 +274,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     env:
-      IDROID_WORK_DIR: /tmp/idroid-work
       IDROID_ROOT: /tmp/idroid-work/root
-      IDROID_IKERNEL: /tmp/idroid-work/host/ikernel
-      IDROID_RUNNER: /tmp/idroid-work/host/run-xcodebuild-linux.sh
       APPLE_CODESIGN_VERSION: "0.29.0"
     steps:
       - name: Check out source
@@ -286,76 +283,14 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Prepare iDroid work directory
-        shell: bash
-        run: |
-          sudo mkdir -p "$IDROID_WORK_DIR"
-          sudo chown "$(id -u):$(id -g)" "$IDROID_WORK_DIR"
-
-      - name: Restore iDroid macOS environment
-        id: idroid-env
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            /tmp/idroid-work/host/ikernel
-            /tmp/idroid-work/host/run-xcodebuild-linux.sh
-            /tmp/idroid-work/root
-          key: macos-idroid-env-v1
-
       - name: Provision Apple Xcode on ARM64 Linux (iDroid)
         id: xcode
-        if: steps.idroid-env.outputs.cache-hit != 'true'
         uses: owngoal-dev/xcodebuild-linux-action-arm64@main
         with:
           work-dir: /tmp/idroid-work
           enable-network: "true"
-          mount-workspace: "false"
+          mount-workspace: "true"
           prepare-swiftpm: "false"
-
-      - name: Trim iOS platforms and verify iDroid environment
-        if: steps.idroid-env.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$IDROID_WORK_DIR/host"
-          cp -f "${{ steps.xcode.outputs.ikernel }}" "$IDROID_IKERNEL"
-          cp -f "${{ steps.xcode.outputs.runner }}" "$IDROID_RUNNER"
-          chmod +x "$IDROID_IKERNEL" "$IDROID_RUNNER"
-
-          # macOS arm64 builds do not need iOS device/simulator platforms.
-          PLATFORMS="$IDROID_ROOT/Applications/Xcode.app/Contents/Developer/Platforms"
-          for plat in iPhoneOS.platform iPhoneSimulator.platform; do
-            if [ -d "${PLATFORMS}/${plat}" ]; then
-              chmod -R u+w "${PLATFORMS}/${plat}" 2>/dev/null || true
-              rm -rf "${PLATFORMS}/${plat}"
-            fi
-          done
-          rm -rf "$IDROID_WORK_DIR/build-ikernel" "$IDROID_WORK_DIR/fwprep" "$IDROID_WORK_DIR/guest-dns"
-
-          "$IDROID_IKERNEL" --root "$IDROID_ROOT" --panel-port 0 /bin/sh -c '
-            set -e
-            export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
-            echo "macOS SDK: $(/usr/bin/xcrun --sdk macosx --show-sdk-path)"
-            /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang --version | head -n 1
-            /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc --version | head -n 1
-          '
-          du -sh "$IDROID_ROOT" "$IDROID_WORK_DIR/host"
-
-      - name: Save iDroid macOS environment
-        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.idroid-env.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: |
-            /tmp/idroid-work/host/ikernel
-            /tmp/idroid-work/host/run-xcodebuild-linux.sh
-            /tmp/idroid-work/root
-          key: ${{ steps.idroid-env.outputs.cache-primary-key }}
-
-      - name: Bind-mount workspace into macOS guest
-        shell: bash
-        run: |
-          mkdir -p "$IDROID_ROOT/work/workspace"
-          sudo mount --bind "$GITHUB_WORKSPACE" "$IDROID_ROOT/work/workspace"
 
       - name: Resolve latest stable Rust toolchain for aarch64-apple-darwin
         id: rust-meta
@@ -535,9 +470,9 @@ jobs:
           } > "$IDROID_ROOT/work/build-macos.sh"
           chmod +x "$IDROID_ROOT/work/build-macos.sh"
 
-          "$IDROID_RUNNER" \
-            --root "$IDROID_ROOT" \
-            --ikernel "$IDROID_IKERNEL" \
+          "${{ steps.xcode.outputs.runner }}" \
+            --root "${{ steps.xcode.outputs.root }}" \
+            --ikernel "${{ steps.xcode.outputs.ikernel }}" \
             --timeout 2400 \
             -- /bin/bash /work/build-macos.sh
 
@@ -719,7 +654,6 @@ jobs:
               "Linux-arch-test-target-",
               "Linux-arch-build-target-",
               "nix-Linux-",
-              "macos-idroid-env-",
               "macos-idroid-rust-",
               "macos-idroid-cargo-",
               "macos-idroid-target-",
