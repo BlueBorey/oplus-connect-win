@@ -276,6 +276,7 @@ jobs:
     env:
       IDROID_ROOT: /tmp/idroid-work/root
       APPLE_CODESIGN_VERSION: "0.29.0"
+      APPLE_CODESIGN_SHA256: "4af92c87ddf52f5f2d1258a3b4e56c7dcb8f1b2468df744976c5f139e031961f"
     steps:
       - name: Check out source
         uses: actions/checkout@v7
@@ -285,7 +286,7 @@ jobs:
 
       - name: Provision Apple Xcode on ARM64 Linux (iDroid)
         id: xcode
-        uses: owngoal-dev/xcodebuild-linux-action-arm64@main
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@v1
         with:
           work-dir: /tmp/idroid-work
           enable-network: "true"
@@ -345,9 +346,11 @@ jobs:
           "$INSTALLER_DIR/install.sh" "${INSTALL_ARGS[@]}"
 
           mkdir -p "$RUNNER_TEMP/rcodesign"
-          curl -fsSL \
-            "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign/${APPLE_CODESIGN_VERSION}/apple-codesign-${APPLE_CODESIGN_VERSION}-aarch64-unknown-linux-musl.tar.gz" \
-            | tar -xz -C "$TMP_TOOLS"
+          RCODESIGN_ARCHIVE="$TMP_TOOLS/apple-codesign.tar.gz"
+          RCODESIGN_URL="https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign/${APPLE_CODESIGN_VERSION}/apple-codesign-${APPLE_CODESIGN_VERSION}-aarch64-unknown-linux-musl.tar.gz"
+          curl -fsSL "$RCODESIGN_URL" -o "$RCODESIGN_ARCHIVE"
+          echo "${APPLE_CODESIGN_SHA256}  ${RCODESIGN_ARCHIVE}" | sha256sum --check -
+          tar -xzf "$RCODESIGN_ARCHIVE" -C "$TMP_TOOLS"
           RCODESIGN_SRC="$(find "$TMP_TOOLS" -type f -name rcodesign | head -n1)"
           install -m 0755 "$RCODESIGN_SRC" "$RUNNER_TEMP/rcodesign/rcodesign"
 
@@ -476,49 +479,75 @@ jobs:
             --timeout 2400 \
             -- /bin/bash /work/build-macos.sh
 
-      - name: Package and ad-hoc sign app bundle
+      - name: Stage macOS app bundle
+        id: stage-macos
         shell: bash
         run: |
           set -euo pipefail
           BIN="dist-bin/oplus-connect-gui"
           test -f "$BIN"
 
-          ICNS_PATH="dist-icon/AppIcon.icns"
-          mkdir -p dist-icon
-          if [ ! -s "$ICNS_PATH" ]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq --no-install-recommends python3-pil
-            python3 - <<'PY'
-          from PIL import Image
-          img = Image.open("oplus-connect-gui/assets/app-icon.png").convert("RGBA")
-          img.save(
-              "dist-icon/AppIcon.icns",
-              format="ICNS",
-              sizes=[(16, 16), (32, 32), (64, 64), (128, 128), (256, 256), (512, 512), (1024, 1024)],
-          )
-          PY
-          fi
-
           APP_DIR="dist/OPLUS Connect.app"
-          rm -rf "$APP_DIR"
-          mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
+          rm -rf "$APP_DIR" dist-macos release-macos
+          mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources" release-macos
           cp "macos/Info.plist" "${APP_DIR}/Contents/Info.plist"
           cp "$BIN" "${APP_DIR}/Contents/MacOS/oplus-connect-gui"
-          cp "$ICNS_PATH" "${APP_DIR}/Contents/Resources/AppIcon.icns"
           chmod +x "${APP_DIR}/Contents/MacOS/oplus-connect-gui"
 
-          RCODESIGN_BIN="$RUNNER_TEMP/rcodesign/rcodesign"
-          "$RCODESIGN_BIN" sign "$APP_DIR"
-          "$RCODESIGN_BIN" print-signature-info "${APP_DIR}/Contents/MacOS/oplus-connect-gui" || true
+          if [ -s "dist-icon/AppIcon.icns" ]; then
+            icon_path="dist-icon/AppIcon.icns"
+          else
+            icon_path="oplus-connect-gui/assets/app-icon.png"
+          fi
 
           base_ver=$(python3 -c 'import tomllib; print(tomllib.load(open("oplus-connect-gui/Cargo.toml", "rb"))["package"]["version"])')
           pkgver="${base_ver}.r$(git rev-list --count HEAD).g$(git rev-parse --short=7 HEAD)"
-          archive="oplus-connect-${pkgver}-macos-arm64.tar.gz"
+          dmg_name="oplus-connect-${pkgver}-macos-arm64.dmg"
 
-          rm -rf release-macos
-          mkdir -p release-macos
-          tar -czf "release-macos/${archive}" -C dist "OPLUS Connect.app"
-          (cd release-macos && sha256sum -- "${archive}" > SHA256SUMS)
+          python3 - "${APP_DIR}/Contents/Info.plist" "$base_ver" "$pkgver" <<'PY'
+          import plistlib, sys
+
+          plist_path, short_ver, build_ver = sys.argv[1], sys.argv[2], sys.argv[3]
+          with open(plist_path, "rb") as fh:
+              data = plistlib.load(fh)
+          data["CFBundleShortVersionString"] = short_ver
+          data["CFBundleVersion"] = build_ver
+          with open(plist_path, "wb") as fh:
+              plistlib.dump(data, fh, fmt=plistlib.FMT_XML)
+          PY
+
+          {
+            echo "base_ver=${base_ver}"
+            echo "pkgver=${pkgver}"
+            echo "dmg_name=${dmg_name}"
+            echo "icon_path=${icon_path}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Package, sign, and verify macOS DMG
+        uses: owngoal-dev/xcodebuild-linux-action-arm64/actions/package@v1
+        env:
+          MACOS_CROSS_RCODESIGN: ${{ runner.temp }}/rcodesign/rcodesign
+        with:
+          app-name: OPLUS Connect
+          bundle-id: io.github.oplusconnect.OplusConnect
+          version: ${{ steps.stage-macos.outputs.base_ver }}
+          build-number: ${{ steps.stage-macos.outputs.pkgver }}
+          min-macos-version: "14.0"
+          app-bundle: dist/OPLUS Connect.app
+          icon-path: ${{ steps.stage-macos.outputs.icon_path }}
+          out-dir: dist-macos
+          build-dmg: "true"
+          dmg-out: release-macos/${{ steps.stage-macos.outputs.dmg_name }}
+          codesign-identity: adhoc
+          verify: "true"
+
+      - name: Checksum macOS package
+        shell: bash
+        env:
+          DMG_NAME: ${{ steps.stage-macos.outputs.dmg_name }}
+        run: |
+          set -euo pipefail
+          (cd release-macos && sha256sum -- "$DMG_NAME" > SHA256SUMS)
           ls -lh release-macos/
 
       - name: Upload macOS package
@@ -527,7 +556,7 @@ jobs:
         with:
           name: oplus-connect-macos-arm64-${{ github.sha }}
           path: |
-            release-macos/*.tar.gz
+            release-macos/*.dmg
             release-macos/SHA256SUMS
           if-no-files-found: error
           overwrite: true
@@ -588,7 +617,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           mkdir release-assets
-          mv -- arch-artifact/*.pkg.tar.zst nix-artifact/*.nar.zst macos-artifact/*.tar.gz release-assets/
+          mv -- arch-artifact/*.pkg.tar.zst nix-artifact/*.nar.zst macos-artifact/*.dmg release-assets/
           cat arch-artifact/SHA256SUMS nix-artifact/SHA256SUMS macos-artifact/SHA256SUMS > release-assets/SHA256SUMS
           cd release-assets
           sha256sum --check SHA256SUMS
@@ -601,7 +630,7 @@ jobs:
           fi
 
           tag=pre-release
-          assets=(*.pkg.tar.zst *.nar.zst *.tar.gz SHA256SUMS)
+          assets=(*.pkg.tar.zst *.nar.zst *.dmg SHA256SUMS)
           if old_assets=$(gh release view "$tag" --json assets --jq '.assets[].name'); then
             gh release upload "$tag" "${assets[@]}" --clobber
             while IFS= read -r asset; do
