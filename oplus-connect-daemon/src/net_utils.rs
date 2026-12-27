@@ -298,15 +298,10 @@ pub fn local_ip_for(peer_ip: Option<&str>) -> Option<String> {
         }
         #[cfg(windows)]
         {
-            let output = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", "Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.InterfaceAlias -notmatch 'vEthernet|WSL|Hyper-V|Loopback|Bluetooth|Clash|Mihomo|Meta|Wintun|Tailscale|ZeroTier' } | Sort-Object { if ($_.InterfaceAlias -match 'WLAN|Wi-Fi') { 0 } else { 1 } } | ForEach-Object { \"$($_.IPAddress)/$($_.PrefixLength)\" }"]).output().ok()?;
-            let text = String::from_utf8_lossy(&output.stdout);
-            let mut list = Vec::new();
-            for line in text.lines() {
-                let Some((a, pr)) = line.trim().split_once('/') else { continue };
-                let (Ok(addr), Ok(prefix)) = (a.parse::<Ipv4Addr>(), pr.parse::<u8>()) else { continue };
-                if !addr.is_loopback() && addr.is_private() { list.push((addr, prefix, a.to_string())); }
-            }
-            list
+            windows_cached_cidrs()
+                .into_iter()
+                .map(|(addr, prefix)| (addr, prefix, addr.to_string()))
+                .collect()
         }
         #[cfg(all(not(target_os = "macos"), not(windows)))]
         {
@@ -483,8 +478,21 @@ pub fn private_ipv4_interfaces() -> Vec<PrivateIpv4Interface> {
 }
 
 #[cfg(windows)]
-fn windows_private_ipv4_interfaces() -> Vec<PrivateIpv4Interface> {
+fn windows_cached_cidrs() -> Vec<(Ipv4Addr, u8)> {
+    use std::os::windows::process::CommandExt;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static CACHE: OnceLock<Mutex<Option<(Instant, Vec<(Ipv4Addr, u8)>)>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock()
+        && let Some((ts, ref cached)) = *guard
+        && ts.elapsed() < Duration::from_secs(30)
+    {
+        return cached.clone();
+    }
     let output = Command::new("powershell.exe")
+        .creation_flags(0x0800_0000)
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -493,11 +501,33 @@ fn windows_private_ipv4_interfaces() -> Vec<PrivateIpv4Interface> {
         ])
         .output()
         .ok();
-    let Some(output) = output else {
-        return Vec::new();
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
-    parse_cidr_private_interfaces(&text)
+    let mut list = Vec::new();
+    if let Some(output) = output {
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            let Some((a, pr)) = line.trim().split_once('/') else { continue };
+            let (Ok(addr), Ok(prefix)) = (a.parse::<Ipv4Addr>(), pr.parse::<u8>()) else { continue };
+            if !addr.is_loopback() && addr.is_private() && prefix <= 32 && !list.iter().any(|(x, _)| *x == addr) {
+                list.push((addr, prefix));
+            }
+        }
+    }
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((Instant::now(), list.clone()));
+    }
+    list
+}
+
+#[cfg(windows)]
+fn windows_private_ipv4_interfaces() -> Vec<PrivateIpv4Interface> {
+    windows_cached_cidrs()
+        .into_iter()
+        .map(|(addr, prefix)| {
+            let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+            let broadcast = Some(Ipv4Addr::from(u32::from(addr) | !mask));
+            PrivateIpv4Interface { addr, broadcast }
+        })
+        .collect()
 }
 
 #[cfg(any(all(not(windows), not(target_os = "macos")), test))]
@@ -609,22 +639,15 @@ fn private_broadcast_ips_from_ip_command() -> Vec<Ipv4Addr> {
 
 #[cfg(windows)]
 fn windows_private_broadcast_ips() -> Vec<Ipv4Addr> {
-    // `ip -4 -o addr show` is unavailable on a normal Windows installation.
-    // Query the same address/prefix data through the built-in NetTCPIP cmdlet.
-    let output = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.InterfaceAlias -notmatch 'vEthernet|WSL|Hyper-V|Loopback|Bluetooth|Clash|Mihomo|Meta|Wintun|Tailscale|ZeroTier' } | Sort-Object { if ($_.InterfaceAlias -match 'WLAN|Wi-Fi') { 0 } else { 1 } } | ForEach-Object { \"$($_.IPAddress)/$($_.PrefixLength)\" }",
-        ])
-        .output()
-        .ok();
-    let Some(output) = output else {
-        return Vec::new();
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
-    parse_cidr_broadcast_ips(&text)
+    let mut broadcasts = Vec::new();
+    for iface in windows_private_ipv4_interfaces() {
+        if let Some(b) = iface.broadcast
+            && !broadcasts.contains(&b)
+        {
+            broadcasts.push(b);
+        }
+    }
+    broadcasts
 }
 
 #[cfg(any(all(not(windows), not(target_os = "macos")), test))]

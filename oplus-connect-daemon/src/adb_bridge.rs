@@ -96,6 +96,16 @@ pub fn is_private_lan_ipv4(ip: &str) -> bool {
     addr.is_private() && !addr.is_loopback() && !addr.is_link_local()
 }
 
+pub fn known_peer_ips() -> Vec<Ipv4Addr> {
+    let cfg = load_or_init_config();
+    cfg.devices
+        .into_iter()
+        .filter_map(|d| d.last_ip)
+        .filter(|ip| is_private_lan_ipv4(ip))
+        .filter_map(|ip| ip.trim().parse::<Ipv4Addr>().ok())
+        .collect()
+}
+
 pub fn sha256_upper_hex(input: &str) -> String {
     let digest = Sha256::digest(input.trim().as_bytes());
     let mut out = String::with_capacity(64);

@@ -2423,6 +2423,118 @@ impl Drop for DataSessionGuard {
 
 pub type EventBroadcaster = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
+pub struct ClientKscInit {
+    pub target_device_id: [u8; 6],
+    pub alias: [u8; 6],
+    pub ksc: Vec<u8>,
+}
+
+fn parse_hex_6(s: &str) -> Option<[u8; 6]> {
+    let trimmed = s.trim();
+    if trimmed.len() != 12 {
+        return None;
+    }
+    let mut out = [0u8; 6];
+    for (slot, chunk) in out.iter_mut().zip(trimmed.as_bytes().chunks(2)) {
+        let hex_str = std::str::from_utf8(chunk).ok()?;
+        *slot = u8::from_str_radix(hex_str, 16).ok()?;
+    }
+    Some(out)
+}
+
+async fn read_one_frame(
+    sock: &mut TcpStream,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>, String> {
+    let fut = async {
+        let mut hdr = [0u8; 2];
+        sock.read_exact(&mut hdr)
+            .await
+            .map_err(|e| format!("read header: {e}"))?;
+        let len = u16::from_be_bytes(hdr) as usize;
+        if len == 0 {
+            return Err("empty frame".to_string());
+        }
+        let mut body = vec![0u8; len];
+        sock.read_exact(&mut body)
+            .await
+            .map_err(|e| format!("read body ({len}B): {e}"))?;
+        Ok(body)
+    };
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| "frame read timed out".to_string())?
+}
+
+/// PC-initiated zero-click KSC reconnect directly to the phone's TCP 46888 EPI/panta server.
+pub async fn connect_client_ksc(
+    peer: std::net::SocketAddr,
+    target_device_id: &str,
+    state: crate::state::AppState,
+) -> Result<(), String> {
+    let target_upper = target_device_id.trim().to_ascii_uppercase();
+    let target_bytes = parse_hex_6(&target_upper)
+        .ok_or_else(|| format!("invalid target device id: {target_upper}"))?;
+    if state.devices.read().await.contains_key(&target_upper) {
+        return Ok(());
+    }
+    let ksc_ref = crate::probe::KSC
+        .as_ref()
+        .map_err(|e| format!("KSC unavailable: {e}"))?;
+    if ksc_ref.alias.len() != 6 || ksc_ref.key.len() != 16 {
+        return Err("KSC alias/key length invalid".to_string());
+    }
+    let mut alias = [0u8; 6];
+    alias.copy_from_slice(&ksc_ref.alias);
+    let init = ClientKscInit {
+        target_device_id: target_bytes,
+        alias,
+        ksc: ksc_ref.key.clone(),
+    };
+    let sock = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        TcpStream::connect(peer),
+    )
+    .await
+    .map_err(|_| format!("connect to {peer} timed out"))?
+    .map_err(|e| format!("connect to {peer} failed: {e}"))?;
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(std::time::Duration::from_secs(30))
+        .with_interval(std::time::Duration::from_secs(10));
+    let _ = socket2::SockRef::from(&sock).set_tcp_keepalive(&ka);
+
+    let hostname = std::env::var("OPLUS_DN").unwrap_or_else(|_| crate::net_utils::hostname());
+    let event_broadcaster: EventBroadcaster = {
+        let s = state.clone();
+        Arc::new(move |msg: &str| s.broadcast_event(msg))
+    };
+    let mut session = DataSessionGuard {
+        state: Some(state.clone()),
+        attached: None,
+    };
+    run_session(
+        sock,
+        peer,
+        SessionParams {
+            hostname: &hostname,
+            service_count: EPI_SERVICE_PROFILE_COUNT,
+            event_broadcaster: Some(event_broadcaster),
+            lifecycle: Some(&state),
+            client_init: Some(init),
+        },
+        |_dev_id| async move { None },
+        &mut session.attached,
+    )
+    .await;
+    if let Some((device_id, token)) = session.attached.take() {
+        let _ = tokio::spawn(async move {
+            state.detach_data_session(&device_id, token).await;
+        })
+        .await;
+    }
+    Ok(())
+}
+
 pub async fn serve_with_events<F, Fut>(
     sock: TcpStream,
     peer: std::net::SocketAddr,
@@ -2450,6 +2562,7 @@ pub async fn serve_with_events<F, Fut>(
             service_count,
             event_broadcaster,
             lifecycle: lifecycle.as_ref(),
+            client_init: None,
         },
         ksc_for_device,
         &mut session.attached,
@@ -2471,6 +2584,7 @@ struct SessionParams<'a> {
     service_count: u8,
     event_broadcaster: Option<EventBroadcaster>,
     lifecycle: Option<&'a crate::state::AppState>,
+    client_init: Option<ClientKscInit>,
 }
 
 async fn run_session<F, Fut>(
@@ -2483,12 +2597,14 @@ async fn run_session<F, Fut>(
     F: Fn(String) -> Fut,
     Fut: Future<Output = Option<Vec<u8>>>,
 {
-    let offer = build_offer(params.hostname, params.service_count, process_endpoint_id());
-    if let Err(error) = write_frame(&mut sock, &offer).await {
-        warn!("panta[{}]: cannot send EPI offer: {}", peer, error);
-        return;
+    if params.client_init.is_none() {
+        let offer = build_offer(params.hostname, params.service_count, process_endpoint_id());
+        if let Err(error) = write_frame(&mut sock, &offer).await {
+            warn!("panta[{}]: cannot send EPI offer: {}", peer, error);
+            return;
+        }
+        debug!("panta[{}]: sent EPI offer ({} bytes)", peer, offer.len());
     }
-    debug!("panta[{}]: sent EPI offer ({} bytes)", peer, offer.len());
 
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut chunk = vec![0u8; 8192];
@@ -2543,6 +2659,163 @@ async fn run_session<F, Fut>(
     let mut client_rc2 = [0u8; 8];
     let mut client_fc = 0u64;
     let mut server_rc2 = [0u8; 8];
+
+    if let Some(init) = params.client_init {
+        let hs_timeout = std::time::Duration::from_secs(5);
+        let offer_body = match read_one_frame(&mut sock, hs_timeout).await {
+            Ok(b) if b.first() == Some(&MSG_EPI_OFFER) => b,
+            Ok(b) => {
+                warn!("panta[{}]: expected EPI offer, got {:?} ({}B)", peer, b.first(), b.len());
+                return;
+            }
+            Err(e) => {
+                debug!("panta[{}]: KSC client read EPI offer failed: {}", peer, e);
+                return;
+            }
+        };
+        let mut as_ans = offer_body.clone();
+        as_ans[0] = MSG_EPI_ANSWER;
+        if let Some(parsed) = parse_answer(&as_ans) {
+            epi_name = parsed.friendly_name;
+            epi_type = parsed.device_category;
+        }
+        let mut answer = build_offer(params.hostname, params.service_count, process_endpoint_id());
+        answer[0] = MSG_EPI_ANSWER;
+        if let Err(error) = write_frame(&mut sock, &answer).await {
+            warn!("panta[{}]: cannot send EPI answer: {}", peer, error);
+            return;
+        }
+        client_rc2 = random_digital_string();
+        client_fc = unix_time();
+        let req_mac = mac_client(&init.ksc, &client_rc2, client_fc);
+        let mut req = Vec::with_capacity(AUTH_REQUEST_LEN);
+        req.push(MSG_AUTH_REQUEST);
+        req.push(PLATFORM_PC);
+        req.extend_from_slice(&client_rc2);
+        req.extend_from_slice(&client_fc.to_be_bytes());
+        req.extend_from_slice(&req_mac);
+        req.extend_from_slice(&our_id);
+        req.extend_from_slice(&init.alias);
+        if let Err(error) = write_frame(&mut sock, &req).await {
+            warn!("panta[{}]: cannot send KSC auth request: {}", peer, error);
+            return;
+        }
+        let resp = match read_one_frame(&mut sock, hs_timeout).await {
+            Ok(b) if b.len() == AUTH_RESPONSE_LEN && b[0] == MSG_AUTH_RESPONSE => b,
+            Ok(b) => {
+                warn!("panta[{}]: unexpected KSC auth response (len={}, type={:?})", peer, b.len(), b.first());
+                return;
+            }
+            Err(e) => {
+                warn!("panta[{}]: KSC auth response failed: {}", peer, e);
+                return;
+            }
+        };
+        if resp[2] != 0x00 {
+            warn!("panta[{}]: KSC auth rejected by phone (status={})", peer, resp[2]);
+            return;
+        }
+        server_rc2.copy_from_slice(&resp[3..11]);
+        let server_time = u64::from_be_bytes(resp[11..19].try_into().unwrap());
+        let mut resp_mac = [0u8; 8];
+        resp_mac.copy_from_slice(&resp[19..27]);
+        let expected_srv_mac = mac_server(&init.ksc, &client_rc2, &server_rc2, server_time);
+        if !mac_matches(&expected_srv_mac, &resp_mac) {
+            warn!("panta[{}]: KSC server MAC mismatch", peer);
+            return;
+        }
+        let confirm_mac = mac_confirm(&init.ksc, &server_rc2, client_fc);
+        let mut confirm = Vec::with_capacity(AUTH_CONFIRM_LEN);
+        confirm.push(MSG_AUTH_CONFIRM);
+        confirm.push(PLATFORM_PC);
+        confirm.push(0x00);
+        confirm.extend_from_slice(&confirm_mac);
+        if let Err(error) = write_frame(&mut sock, &confirm).await {
+            warn!("panta[{}]: cannot send KSC auth confirm: {}", peer, error);
+            return;
+        }
+
+        let device_id_hex = hex(&init.target_device_id).to_ascii_uppercase();
+        ksc = Some(init.ksc);
+        peer_device_id = Some(init.target_device_id);
+        authenticated_device_id = Some(init.target_device_id);
+        authenticated_category = if epi_type == 0 { 8 } else { epi_type };
+        if let Some(state) = params.lifecycle {
+            let display_name = if epi_name.is_empty() {
+                "OPPO Phone".to_string()
+            } else {
+                epi_name.clone()
+            };
+            {
+                let mut devices = state.devices.write().await;
+                devices
+                    .entry(device_id_hex.clone())
+                    .and_modify(|d| {
+                        d.is_connected = true;
+                        d.ip_address = Some(peer.ip().to_string());
+                        if !epi_name.is_empty() {
+                            d.device_name = epi_name.clone();
+                        }
+                        d.last_seen = unix_time();
+                    })
+                    .or_insert_with(|| crate::state::DeviceInfo {
+                        device_id: device_id_hex.clone(),
+                        device_name: display_name.clone(),
+                        device_model: String::new(),
+                        device_type: crate::state::device_type_name(authenticated_category as u64)
+                            .to_string(),
+                        brand: "OPPO".to_string(),
+                        os_version: String::new(),
+                        battery: 0,
+                        is_charging: false,
+                        connect_type: "wifi".to_string(),
+                        ip_address: Some(peer.ip().to_string()),
+                        is_connected: true,
+                        last_seen: unix_time(),
+                    });
+            }
+            let token = state.attach_data_session(&device_id_hex).await;
+            if let Ok(local_addr) = sock.local_addr() {
+                if let Some(registration) =
+                    state.kms.register_bus(&device_id_hex, peer.ip(), local_addr.ip())
+                {
+                    kms_controller = Some(registration.into_controller(
+                        device_id_hex.clone(),
+                        epi_name.clone(),
+                        authenticated_category,
+                        params.hostname.to_string(),
+                        crate::net_utils::pdid(),
+                    ));
+                }
+                cast_controller =
+                    state.cast.register_bus(&device_id_hex, peer.ip(), local_addr.ip());
+                expand_cast_controller = state
+                    .expand_cast
+                    .register_bus(
+                        &device_id_hex,
+                        peer.ip(),
+                        local_addr.ip(),
+                        &epi_name,
+                        params.hostname,
+                        &crate::net_utils::pdid(),
+                    )
+                    .map(|(c, _)| c);
+            }
+            crate::adb_bridge::notify_device_connected(&device_id_hex, &peer.ip().to_string());
+            *attached_device = Some((device_id_hex.clone(), token));
+        }
+        info!(
+            "panta[{}]: KSC client auto-reconnect authenticated ({}, {})",
+            peer,
+            if epi_name.is_empty() { "OPPO Phone" } else { &epi_name },
+            device_id_hex
+        );
+        let list = build_service_list(&SERVICE_PROFILES);
+        if let Err(error) = write_frame(&mut sock, &list).await {
+            warn!("panta[{}]: cannot send service list: {}", peer, error);
+            return;
+        }
+    }
 
     // Take a baseline without delaying the handshake.
     let mut last_clipboard = None;

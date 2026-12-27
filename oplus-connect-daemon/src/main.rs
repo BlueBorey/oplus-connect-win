@@ -81,12 +81,64 @@ async fn main() -> Result<(), Error> {
     }
     let peer_state = state.clone();
     let announcer = announcer.spawn_with_state(state.clone(), move || {
-        peer_state.devices.try_read().ok().and_then(|devices| {
-            devices
-                .values()
-                .filter_map(|device| device.ip_address.as_deref())
-                .find_map(|ip| ip.parse().ok())
-        })
+        peer_state
+            .devices
+            .try_read()
+            .ok()
+            .and_then(|devices| {
+                devices
+                    .values()
+                    .filter_map(|device| device.ip_address.as_deref())
+                    .find_map(|ip| ip.parse().ok())
+            })
+            .or_else(|| {
+                oplus_connect_daemon::net_utils::last_lan_peer(std::time::Duration::from_secs(86400))
+            })
+            .or_else(|| {
+                oplus_connect_daemon::adb_bridge::known_peer_ips()
+                    .into_iter()
+                    .next()
+            })
+    });
+    let reconnect_state = state.clone();
+    servers.spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Let listeners and SDP announcer start first.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        loop {
+            tick.tick().await;
+            if !reconnect_state.devices.read().await.is_empty() {
+                continue;
+            }
+            let mut candidates: Vec<(std::net::Ipv4Addr, String)> = Vec::new();
+            for dev in reconnect_state.list_discovered_devices() {
+                if let Ok(ip) = dev.ip_address.parse::<std::net::Ipv4Addr>() {
+                    candidates.push((ip, dev.device_id));
+                }
+            }
+            let cfg = oplus_connect_daemon::adb_bridge::load_or_init_config();
+            for dev in cfg.devices {
+                if let (Some(ip_s), Some(id)) = (dev.last_ip, dev.oppo_device_id)
+                    && let Ok(ip) = ip_s.trim().parse::<std::net::Ipv4Addr>()
+                    && !candidates.iter().any(|(c_ip, _)| *c_ip == ip)
+                {
+                    candidates.push((ip, id));
+                }
+            }
+            for (ip, dev_id) in candidates {
+                if !reconnect_state.devices.read().await.is_empty() {
+                    break;
+                }
+                let peer = std::net::SocketAddr::new(std::net::IpAddr::V4(ip), 46888);
+                let _ = oplus_connect_daemon::panta::connect_client_ksc(
+                    peer,
+                    &dev_id,
+                    reconnect_state.clone(),
+                )
+                .await;
+            }
+        }
     });
     servers.spawn(async move {
         ClipboardSync::new(state).run().await;

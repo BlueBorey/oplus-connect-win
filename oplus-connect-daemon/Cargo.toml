@@ -51,6 +51,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = [
     "tls12",
 ] }
 uuid = { version = "1", features = ["v4"] }
+socket2 = "0.6"
 
 [dev-dependencies]
 tokio = { version = "1.40", features = ["test-util"] }

@@ -278,22 +278,31 @@ impl Announcer {
         )
     }
 
-    fn senseless_once(&self, interfaces: &[crate::net_utils::PrivateIpv4Interface]) {
+    fn senseless_once(&self, interfaces: &[crate::net_utils::PrivateIpv4Interface], peer: Option<Ipv4Addr>) {
         if interfaces.is_empty() {
             let payload = self.senseless_payload(&self.virtual_ip);
             let target = SocketAddr::from((SDP_MULTICAST, SENSELESS_PORT));
             if let Err(error) = self.socket.send_to(payload.as_bytes(), target) {
                 debug!("senseless multicast {} failed: {}", target, error);
             }
-            return;
-        }
-        for iface in interfaces {
-            let payload = self.senseless_payload(&iface.addr.to_string());
-            if set_multicast_if_v4(&self.socket, iface.addr).is_ok() {
-                let target = SocketAddr::from((SDP_MULTICAST, SENSELESS_PORT));
-                if let Err(error) = self.socket.send_to(payload.as_bytes(), target) {
-                    debug!("senseless multicast via {} failed: {}", iface.addr, error);
+        } else {
+            for iface in interfaces {
+                let payload = self.senseless_payload(&iface.addr.to_string());
+                if set_multicast_if_v4(&self.socket, iface.addr).is_ok() {
+                    let target = SocketAddr::from((SDP_MULTICAST, SENSELESS_PORT));
+                    if let Err(error) = self.socket.send_to(payload.as_bytes(), target) {
+                        debug!("senseless multicast via {} failed: {}", iface.addr, error);
+                    }
                 }
+            }
+        }
+        if let Some(ip) = peer {
+            let virtual_ip = crate::net_utils::local_ip_for(Some(&ip.to_string()))
+                .unwrap_or_else(|| self.virtual_ip.clone());
+            let payload = self.senseless_payload(&virtual_ip);
+            let target = SocketAddr::from((ip, SENSELESS_PORT));
+            if let Err(error) = self.socket.send_to(payload.as_bytes(), target) {
+                debug!("senseless unicast {} failed: {}", target, error);
             }
         }
     }
@@ -332,10 +341,10 @@ impl Announcer {
     /// broadcast so multi-homed hosts reach phones on Wi-Fi / LAN subnets.
     pub fn query_once(&self) {
         let interfaces = crate::net_utils::private_ipv4_interfaces();
-        self.query_once_on(&interfaces);
+        self.query_once_on(&interfaces, None);
     }
 
-    fn query_once_on(&self, interfaces: &[crate::net_utils::PrivateIpv4Interface]) {
+    fn query_once_on(&self, interfaces: &[crate::net_utils::PrivateIpv4Interface], peer: Option<Ipv4Addr>) {
         let response_port = self
             .discover_socket
             .local_addr()
@@ -346,21 +355,30 @@ impl Announcer {
             let _ = self
                 .discover_socket
                 .send_to(payload.as_bytes(), (SDP_MULTICAST, SDP_ANNOUNCE_PORT));
-            return;
-        }
-        for iface in interfaces {
-            let payload = self.query_payload_with(&iface.addr.to_string(), response_port);
-            if set_multicast_if_v4(&self.discover_socket, iface.addr).is_ok() {
-                let target = SocketAddr::from((SDP_MULTICAST, SDP_ANNOUNCE_PORT));
-                if let Err(error) = self.discover_socket.send_to(payload.as_bytes(), target) {
-                    debug!("sdp query multicast via {} failed: {}", iface.addr, error);
+        } else {
+            for iface in interfaces {
+                let payload = self.query_payload_with(&iface.addr.to_string(), response_port);
+                if set_multicast_if_v4(&self.discover_socket, iface.addr).is_ok() {
+                    let target = SocketAddr::from((SDP_MULTICAST, SDP_ANNOUNCE_PORT));
+                    if let Err(error) = self.discover_socket.send_to(payload.as_bytes(), target) {
+                        debug!("sdp query multicast via {} failed: {}", iface.addr, error);
+                    }
+                }
+                if let Some(brd) = iface.broadcast {
+                    let target = SocketAddr::from((brd, SDP_ANNOUNCE_PORT));
+                    if let Err(error) = self.discover_socket.send_to(payload.as_bytes(), target) {
+                        debug!("sdp query directed broadcast {} failed: {}", target, error);
+                    }
                 }
             }
-            if let Some(brd) = iface.broadcast {
-                let target = SocketAddr::from((brd, SDP_ANNOUNCE_PORT));
-                if let Err(error) = self.discover_socket.send_to(payload.as_bytes(), target) {
-                    debug!("sdp query directed broadcast {} failed: {}", target, error);
-                }
+        }
+        if let Some(ip) = peer {
+            let virtual_ip = crate::net_utils::local_ip_for(Some(&ip.to_string()))
+                .unwrap_or_else(|| self.virtual_ip.clone());
+            let payload = self.query_payload_with(&virtual_ip, response_port);
+            let target = SocketAddr::from((ip, SDP_ANNOUNCE_PORT));
+            if let Err(error) = self.discover_socket.send_to(payload.as_bytes(), target) {
+                debug!("sdp query unicast {} failed: {}", target, error);
             }
         }
     }
@@ -370,8 +388,8 @@ impl Announcer {
     /// phone dials an address it can actually reach on a multi-homed host.
     pub fn announce_once(&self, peer: Option<Ipv4Addr>) {
         let default = self.payload();
-        let directed: Vec<(Ipv4Addr, String)> = self
-            .private_broadcasts
+        let broadcasts = crate::net_utils::private_broadcast_ips();
+        let directed: Vec<(Ipv4Addr, String)> = broadcasts
             .iter()
             .map(|ip| {
                 let virtual_ip = crate::net_utils::local_ip_for(Some(&ip.to_string()))
@@ -494,8 +512,9 @@ impl Announcer {
                 if worker_cancelled.load(Ordering::Acquire) {
                     break;
                 }
+                let peer = peer_provider();
                 if last_announce.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
-                    self.announce_once(peer_provider());
+                    self.announce_once(peer);
                     last_announce = Some(Instant::now());
                 }
 
@@ -514,7 +533,7 @@ impl Announcer {
                     .then(crate::net_utils::private_ipv4_interfaces);
 
                 if senseless_due {
-                    self.senseless_once(interfaces.as_deref().unwrap_or_default());
+                    self.senseless_once(interfaces.as_deref().unwrap_or_default(), peer);
                     last_senseless = Some(Instant::now());
                 }
 
@@ -522,7 +541,7 @@ impl Announcer {
                     if due_periodic || due_manual {
                         let interfaces = interfaces.as_deref().unwrap_or_default();
                         local_ips = interfaces.iter().map(|iface| iface.addr).collect();
-                        self.query_once_on(interfaces);
+                        self.query_once_on(interfaces, peer);
                         last_query = Some(Instant::now());
                     }
                     if last_prune.elapsed() >= Duration::from_secs(2) {
@@ -699,8 +718,8 @@ fn set_multicast_if_v4(socket: &UdpSocket, addr: Ipv4Addr) -> std::io::Result<()
 }
 
 #[cfg(not(unix))]
-fn set_multicast_if_v4(_socket: &UdpSocket, _addr: Ipv4Addr) -> std::io::Result<()> {
-    Ok(())
+fn set_multicast_if_v4(socket: &UdpSocket, addr: Ipv4Addr) -> std::io::Result<()> {
+    socket2::SockRef::from(socket).set_multicast_if_v4(&addr)
 }
 
 fn is_local_ip(ip: IpAddr, local_ips: &[Ipv4Addr]) -> bool {

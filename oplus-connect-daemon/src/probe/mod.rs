@@ -248,6 +248,10 @@ pub async fn serve_data_listener_with_state(listener: TcpListener, state: crate:
                 continue;
             }
         };
+        let ka = socket2::TcpKeepalive::new()
+            .with_time(std::time::Duration::from_secs(30))
+            .with_interval(std::time::Duration::from_secs(10));
+        let _ = socket2::SockRef::from(&socket).set_tcp_keepalive(&ka);
         debug!("data[{}]: connection from {}", port, peer);
         let tx = peers()
             .lock()
