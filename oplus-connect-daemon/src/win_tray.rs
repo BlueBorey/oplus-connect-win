@@ -31,6 +31,7 @@ const ID_OPEN_LOG: usize = 1004;
 const ID_AUTOSTART: usize = 1005;
 const ID_EXIT: usize = 1006;
 const ID_COPY_LATEST_OTP: usize = 1007;
+const ID_SAVE_LATEST: usize = 1008;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static TRAY_STATE: OnceLock<AppState> = OnceLock::new();
@@ -118,7 +119,28 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let menu = CreatePopupMenu();
             let s0 = wide(&status_summary());
             let s_reconnect = wide("立即重连手机与 ADB");
-            let s_copy = wide("复制最新截图");
+            let latest_remote = crate::win_media_toast::latest_remote_media();
+            let (copy_label, copy_flag) = match &latest_remote {
+                Some(item) => (
+                    format!(
+                        "复制最新{} ({})",
+                        if item.is_image() { "截图/图片" } else { "手机文件" },
+                        crate::win_media_toast::format_size(item.size_bytes)
+                    ),
+                    MF_STRING,
+                ),
+                None if crate::win_media_toast::latest_media_path().is_some() => {
+                    ("复制最新接收文件".to_string(), MF_STRING)
+                }
+                None => ("复制最新手机文件 (暂无)".to_string(), MF_STRING | MF_GRAYED),
+            };
+            let s_copy = wide(&copy_label);
+            let save_flag = if latest_remote.is_some() {
+                MF_STRING
+            } else {
+                MF_STRING | MF_GRAYED
+            };
+            let s_save = wide("保存最新手机文件到电脑");
             let latest_otp = crate::win_media_toast::latest_otp();
             let (otp_label, otp_flag) = match &latest_otp {
                 Some(otp) => (
@@ -141,7 +163,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_STATUS, s0.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             AppendMenuW(menu, MF_STRING, ID_RECONNECT, s_reconnect.as_ptr());
-            AppendMenuW(menu, MF_STRING, ID_COPY_LATEST, s_copy.as_ptr());
+            AppendMenuW(menu, copy_flag, ID_COPY_LATEST, s_copy.as_ptr());
+            AppendMenuW(menu, save_flag, ID_SAVE_LATEST, s_save.as_ptr());
             AppendMenuW(menu, otp_flag, ID_COPY_LATEST_OTP, s_copy_otp.as_ptr());
             AppendMenuW(menu, MF_STRING, ID_OPEN_DIR, s_dir.as_ptr());
             AppendMenuW(menu, MF_STRING, ID_OPEN_LOG, s_log.as_ptr());
@@ -176,9 +199,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     info!("win_tray: manual reconnect requested");
                 }
                 ID_COPY_LATEST => {
-                    if let Some(p) = crate::win_media_toast::latest_media_path() {
+                    if let Some(item) = crate::win_media_toast::latest_remote_media() {
+                        std::thread::spawn(move || {
+                            crate::win_media_toast::copy_remote_item_on_demand(&item)
+                        });
+                    } else if let Some(p) = crate::win_media_toast::latest_media_path() {
                         std::thread::spawn(move || {
                             crate::win_media_toast::copy_path_to_clipboard(&p)
+                        });
+                    }
+                }
+                ID_SAVE_LATEST => {
+                    if let Some(item) = crate::win_media_toast::latest_remote_media() {
+                        std::thread::spawn(move || {
+                            crate::win_media_toast::save_remote_item_on_demand(&item)
                         });
                     }
                 }
