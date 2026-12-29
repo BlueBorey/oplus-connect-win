@@ -165,6 +165,47 @@ fn should_attempt(key: &str, cooldown: Duration) -> bool {
     true
 }
 
+static READY_ENDPOINT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+pub fn current_ready_endpoint() -> Option<String> {
+    READY_ENDPOINT
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+fn set_ready_endpoint(endpoint: Option<String>) {
+    let mut guard = READY_ENDPOINT
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = endpoint;
+}
+
+fn clear_ready_endpoint_if_matches(endpoint: &str) {
+    let mut guard = READY_ENDPOINT
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.as_deref() == Some(endpoint) {
+        *guard = None;
+    }
+}
+
+pub fn parse_adb_endpoint_state(devices_output: &str, endpoint: &str) -> Option<String> {
+    for line in devices_output.lines().skip(1) {
+        let mut parts = line.split_whitespace();
+        let (Some(serial), Some(state)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if serial == endpoint {
+            return Some(state.to_string());
+        }
+    }
+    None
+}
+
 fn run_adb(adb_path: &str, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new(adb_path);
     cmd.args(args);
@@ -195,20 +236,109 @@ pub fn notify_device_connected(oppo_device_id: &str, ip: &str) {
         let device_id = oppo_device_id.to_ascii_uppercase();
         let ip_owned = ip.trim().to_string();
         let _ = std::thread::Builder::new().name("oplus-adb-bridge".into()).spawn(move || {
-            connect_and_verify(&cfg, &device_id, &ip_owned, &endpoint);
+            let _ = connect_and_verify(&cfg, &device_id, &ip_owned, &endpoint);
         });
     }
 }
 
+pub fn ensure_device_adb_connected(oppo_device_id: &str, ip: &str, force: bool) -> bool {
+    #[cfg(test)]
+    {
+        let _ = (oppo_device_id, ip, force);
+        false
+    }
+    #[cfg(not(test))]
+    {
+        if !is_private_lan_ipv4(ip) {
+            return false;
+        }
+        let cfg = load_or_init_config();
+        if !cfg.enabled || cfg.fixed_tcp_port == 0 {
+            return false;
+        }
+        let ip_trimmed = ip.trim();
+        let endpoint = format!("{ip_trimmed}:{}", cfg.fixed_tcp_port);
+        if let Ok(list) = run_adb(&cfg.adb_path, &["devices"]) {
+            match parse_adb_endpoint_state(&list, &endpoint).as_deref() {
+                Some("device") if !force => {
+                    set_ready_endpoint(Some(endpoint));
+                    return true;
+                }
+                Some("offline") => {
+                    let _ = run_adb(&cfg.adb_path, &["disconnect", &endpoint]);
+                    clear_ready_endpoint_if_matches(&endpoint);
+                }
+                Some(_) | None => {
+                    clear_ready_endpoint_if_matches(&endpoint);
+                }
+            }
+        }
+        if !force && !should_attempt(&endpoint, Duration::from_secs(cfg.cooldown_secs)) {
+            debug!("adb_bridge: skipping periodic reconnect for {endpoint} (cooldown)");
+            return false;
+        }
+        let device_id = oppo_device_id.to_ascii_uppercase();
+        connect_and_verify(&cfg, &device_id, ip_trimmed, &endpoint)
+    }
+}
+
+pub fn trigger_reconnect_now(state: &crate::state::AppState) {
+    state.request_discovery();
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    if let Ok(devices) = state.devices.try_read() {
+        for d in devices.values() {
+            if let Some(ip) = d.ip_address.as_deref()
+                && is_private_lan_ipv4(ip)
+            {
+                let ip_s = ip.trim().to_string();
+                if !candidates.iter().any(|(_, c_ip)| c_ip == &ip_s) {
+                    candidates.push((d.device_id.to_ascii_uppercase(), ip_s));
+                }
+            }
+        }
+    }
+    let cfg = load_or_init_config();
+    for dev in cfg.devices {
+        if let (Some(id), Some(ip)) = (dev.oppo_device_id, dev.last_ip)
+            && is_private_lan_ipv4(&ip)
+        {
+            let ip_s = ip.trim().to_string();
+            if !candidates.iter().any(|(_, c_ip)| c_ip == &ip_s) {
+                candidates.push((id.to_ascii_uppercase(), ip_s));
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("oplus-adb-reconnect".into())
+        .spawn(move || {
+            for (device_id, ip) in candidates {
+                if ensure_device_adb_connected(&device_id, &ip, true) {
+                    break;
+                }
+            }
+        });
+}
+
 #[cfg(not(test))]
-fn connect_and_verify(cfg: &AdbBridgeConfig, oppo_device_id: &str, ip: &str, endpoint: &str) {
+fn connect_and_verify(cfg: &AdbBridgeConfig, oppo_device_id: &str, ip: &str, endpoint: &str) -> bool {
     let expected_hash = cfg.devices.iter()
         .find(|d| d.oppo_device_id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(oppo_device_id)))
         .and_then(|d| d.android_id_sha256.as_deref());
     match run_adb(&cfg.adb_path, &["connect", endpoint]) {
         Ok(out) if out.starts_with("connected to") || out.starts_with("already connected to") => {}
-        Ok(out) => { warn!("adb_bridge: connect {endpoint} returned: {out}"); return; }
-        Err(err) => { warn!("adb_bridge: connect {endpoint} failed: {err}"); return; }
+        Ok(out) => {
+            warn!("adb_bridge: connect {endpoint} returned: {out}");
+            clear_ready_endpoint_if_matches(endpoint);
+            return false;
+        }
+        Err(err) => {
+            warn!("adb_bridge: connect {endpoint} failed: {err}");
+            clear_ready_endpoint_if_matches(endpoint);
+            return false;
+        }
     }
     if let Some(expected) = expected_hash {
         match run_adb(&cfg.adb_path, &["-s", endpoint, "shell", "settings", "get", "secure", "android_id"]) {
@@ -216,9 +346,14 @@ fn connect_and_verify(cfg: &AdbBridgeConfig, oppo_device_id: &str, ip: &str, end
             Ok(_) => {
                 warn!("adb_bridge: identity mismatch on {endpoint}; disconnecting");
                 let _ = run_adb(&cfg.adb_path, &["disconnect", endpoint]);
-                return;
+                clear_ready_endpoint_if_matches(endpoint);
+                return false;
             }
-            Err(err) => { warn!("adb_bridge: android_id check failed on {endpoint}: {err}"); return; }
+            Err(err) => {
+                warn!("adb_bridge: android_id check failed on {endpoint}: {err}");
+                clear_ready_endpoint_if_matches(endpoint);
+                return false;
+            }
         }
     }
     if let Ok(w) = run_adb(&cfg.adb_path, &["-s", endpoint, "shell", "settings", "get", "global", "adb_wifi_enabled"])
@@ -227,6 +362,7 @@ fn connect_and_verify(cfg: &AdbBridgeConfig, oppo_device_id: &str, ip: &str, end
         warn!("adb_bridge: disabling adb_wifi_enabled=1 on {endpoint} to prevent per-AP trust prompts");
         let _ = run_adb(&cfg.adb_path, &["-s", endpoint, "shell", "settings", "put", "global", "adb_wifi_enabled", "0"]);
     }
+    set_ready_endpoint(Some(endpoint.to_string()));
     info!("adb_bridge: native-tcp ADB ready on {endpoint} (device {oppo_device_id})");
     let mut updated = cfg.clone();
     if let Some(dev) = updated.devices.iter_mut()
@@ -236,6 +372,7 @@ fn connect_and_verify(cfg: &AdbBridgeConfig, oppo_device_id: &str, ip: &str, end
         dev.last_ip = Some(ip.to_string());
         let _ = save_config(&config_path(), &updated);
     }
+    true
 }
 
 pub fn onboard_usb_device(usb_serial: Option<&str>, oppo_device_id: Option<&str>) -> Result<TrustedAdbDevice, String> {
@@ -297,5 +434,19 @@ mod tests {
         assert!(should_attempt("t:45555", Duration::from_secs(60)));
         assert!(!should_attempt("t:45555", Duration::from_secs(60)));
         assert!(should_attempt("t:45555", Duration::from_secs(0)));
+    }
+    #[test]
+    fn parse_adb_endpoint_state_works() {
+        let sample = concat!(
+            "List of devices attached\n",
+            "10.0.0.5:45555\tdevice\n",
+            "10.0.0.6:45555\toffline\n",
+            "10.0.0.7:45555\tunauthorized\n",
+            "\n",
+        );
+        assert_eq!(parse_adb_endpoint_state(sample, "10.0.0.5:45555").as_deref(), Some("device"));
+        assert_eq!(parse_adb_endpoint_state(sample, "10.0.0.6:45555").as_deref(), Some("offline"));
+        assert_eq!(parse_adb_endpoint_state(sample, "10.0.0.7:45555").as_deref(), Some("unauthorized"));
+        assert_eq!(parse_adb_endpoint_state(sample, "10.0.0.8:45555"), None);
     }
 }

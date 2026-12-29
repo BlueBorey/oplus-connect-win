@@ -49,6 +49,10 @@ pub fn download_dir() -> PathBuf {
     if let Some(custom) = std::env::var_os("OPLUS_DOWNLOAD_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(custom);
     }
+    #[cfg(windows)]
+    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        return PathBuf::from(profile).join("Downloads").join("OPlusConnect");
+    }
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));

@@ -2,6 +2,8 @@ pub mod adb_bridge;
 #[cfg(windows)]
 pub mod win_media_toast;
 #[cfg(windows)]
+pub mod win_runtime;
+#[cfg(windows)]
 pub mod win_tray;
 pub mod cast;
 pub mod clipboard;

@@ -106,7 +106,21 @@ pub fn hostname() -> String {
     }
     #[cfg(windows)]
     {
-        std::env::var("COMPUTERNAME").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).or_else(|| Command::new("hostname").output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty())).unwrap_or_else(|| "Windows PC".to_string())
+        use std::os::windows::process::CommandExt;
+        std::env::var("COMPUTERNAME")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                Command::new("hostname")
+                    .creation_flags(0x0800_0000)
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "Windows PC".to_string())
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
@@ -156,9 +170,41 @@ pub fn local_device_id() -> String {
     }
     #[cfg(windows)]
     {
-        let raw = Command::new("reg").args(["query", r"HKLM\SOFTWARE\Microsoft\Cryptography", "/v", "MachineGuid"]).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-        let hex: String = raw.lines().find(|l| l.contains("MachineGuid")).and_then(|l| l.split_whitespace().last()).unwrap_or("").chars().filter(|c| c.is_ascii_hexdigit()).map(|c| c.to_ascii_lowercase()).collect();
-        if hex.len() >= 12 { format!("pc_{}", &hex[..12]) } else { "pc_windows_000000".to_string() }
+        use std::os::windows::process::CommandExt;
+        use std::sync::OnceLock;
+
+        static CACHED_ID: OnceLock<String> = OnceLock::new();
+        CACHED_ID
+            .get_or_init(|| {
+                let raw = Command::new("reg")
+                    .creation_flags(0x0800_0000)
+                    .args([
+                        "query",
+                        r"HKLM\SOFTWARE\Microsoft\Cryptography",
+                        "/v",
+                        "MachineGuid",
+                    ])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    .unwrap_or_default();
+                let hex: String = raw
+                    .lines()
+                    .find(|l| l.contains("MachineGuid"))
+                    .and_then(|l| l.split_whitespace().last())
+                    .unwrap_or("")
+                    .chars()
+                    .filter(|c| c.is_ascii_hexdigit())
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                if hex.len() >= 12 {
+                    format!("pc_{}", &hex[..12])
+                } else {
+                    "pc_windows_000000".to_string()
+                }
+            })
+            .clone()
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
@@ -565,7 +611,7 @@ fn parse_private_ipv4_interfaces(text: &str) -> Vec<PrivateIpv4Interface> {
     interfaces
 }
 
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn parse_cidr_private_interfaces(text: &str) -> Vec<PrivateIpv4Interface> {
     let mut interfaces = Vec::new();
     for line in text.lines() {
@@ -683,7 +729,7 @@ fn parse_private_broadcast_ips(text: &str) -> Vec<Ipv4Addr> {
     broadcasts
 }
 
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn parse_cidr_broadcast_ips(text: &str) -> Vec<Ipv4Addr> {
     let mut broadcasts = Vec::new();
     for line in text.lines() {

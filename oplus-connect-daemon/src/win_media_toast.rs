@@ -20,7 +20,7 @@ pub fn set_latest_media_path(path: PathBuf) {
     if let Ok(mut g) = LATEST_MEDIA.get_or_init(|| Mutex::new(None)).lock() { *g = Some(path); }
 }
 pub fn downloads_dir() -> PathBuf {
-    std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join("Downloads").join("OPlusConnect")
+    crate::file_share::receive::download_dir()
 }
 fn is_image_file(path: &Path) -> bool {
     matches!(path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(), Some("png"|"jpg"|"jpeg"|"bmp"|"webp"))

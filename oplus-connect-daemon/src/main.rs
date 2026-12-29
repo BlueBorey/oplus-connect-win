@@ -1,38 +1,122 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 #[cfg(unix)]
 use oplus_connect_daemon::ipc::{
     event_hub::EventHub, runtime::RuntimeDir, uds_http::UdsHttpServer,
 };
 use oplus_connect_daemon::{clipboard::ClipboardSync, discovery, probe, state::AppState};
-use tokio::{net::TcpListener, task::JoinSet};
+use std::sync::Arc;
+use tokio::{net::TcpListener, sync::Notify, task::JoinSet};
 use tracing::info;
 use tracing_subscriber::FmtSubscriber;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
-#[tokio::main]
-async fn main() -> Result<(), Error> {
-    let subscriber = FmtSubscriber::builder()
-        .with_max_level(oplus_connect_daemon::log_level_from_env())
-        .with_target(false)
-        .finish();
-    tracing::subscriber::set_global_default(subscriber)?;
+fn print_help() {
+    println!(
+        "oplus-connect-daemon {}\n\
+         Usage:\n\
+         \toplus-connect-daemon                                  Run background daemon & tray\n\
+         \toplus-connect-daemon --onboard-adb [serial] [oppo_id] Onboard USB phone to native-tcp 45555\n\
+         \toplus-connect-daemon --version                        Show version\n\
+         \toplus-connect-daemon --help                           Show this help",
+        env!("CARGO_PKG_VERSION")
+    );
+}
 
+fn main() -> Result<(), Error> {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("--onboard-adb") {
-        let usb = args.get(2).map(String::as_str);
-        let oppo_id = args.get(3).map(String::as_str);
-        match oplus_connect_daemon::adb_bridge::onboard_usb_device(usb, oppo_id) {
-            Ok(dev) => {
-                println!("{}", serde_json::to_string_pretty(&dev)?);
-                return Ok(());
-            }
-            Err(e) => return Err(e.into()),
+    match args.get(1).map(String::as_str) {
+        Some("--help" | "-h") => {
+            #[cfg(windows)]
+            oplus_connect_daemon::win_runtime::attach_parent_console_if_available();
+            print_help();
+            return Ok(());
         }
+        Some("--version" | "-V") => {
+            #[cfg(windows)]
+            oplus_connect_daemon::win_runtime::attach_parent_console_if_available();
+            println!("oplus-connect-daemon {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some("--onboard-adb") => {
+            #[cfg(windows)]
+            oplus_connect_daemon::win_runtime::attach_parent_console_if_available();
+            let subscriber = FmtSubscriber::builder()
+                .with_max_level(oplus_connect_daemon::log_level_from_env())
+                .with_target(false)
+                .with_ansi(false)
+                .with_writer(std::io::stderr)
+                .finish();
+            let _ = tracing::subscriber::set_global_default(subscriber);
+            let usb = args.get(2).map(String::as_str);
+            let oppo_id = args.get(3).map(String::as_str);
+            match oplus_connect_daemon::adb_bridge::onboard_usb_device(usb, oppo_id) {
+                Ok(dev) => {
+                    println!("{}", serde_json::to_string_pretty(&dev)?);
+                    return Ok(());
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        _ => {}
     }
+
+    #[cfg(windows)]
+    let (_instance_guard, adb_keepalive_secs) = {
+        let Some(guard) = oplus_connect_daemon::win_runtime::acquire_single_instance() else {
+            return Ok(());
+        };
+        let win_cfg = oplus_connect_daemon::win_runtime::load_or_init_config();
+        // SAFETY: still single-threaded before Tokio runtime creation.
+        unsafe {
+            oplus_connect_daemon::win_runtime::apply_config_defaults_single_threaded(&win_cfg);
+        }
+        match oplus_connect_daemon::win_runtime::make_file_log_writer() {
+            Ok(writer) => {
+                let subscriber = FmtSubscriber::builder()
+                    .with_max_level(oplus_connect_daemon::log_level_from_env())
+                    .with_target(false)
+                    .with_ansi(false)
+                    .with_writer(writer)
+                    .finish();
+                tracing::subscriber::set_global_default(subscriber)?;
+            }
+            Err(_) => {
+                let subscriber = FmtSubscriber::builder()
+                    .with_max_level(oplus_connect_daemon::log_level_from_env())
+                    .with_target(false)
+                    .with_ansi(false)
+                    .with_writer(std::io::stderr)
+                    .finish();
+                tracing::subscriber::set_global_default(subscriber)?;
+            }
+        }
+        (guard, win_cfg.effective_adb_keepalive_secs())
+    };
+
+    #[cfg(not(windows))]
+    let adb_keepalive_secs = {
+        let subscriber = FmtSubscriber::builder()
+            .with_max_level(oplus_connect_daemon::log_level_from_env())
+            .with_target(false)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber)?;
+        30u64
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(run_daemon(adb_keepalive_secs))
+}
+
+async fn run_daemon(adb_keepalive_secs: u64) -> Result<(), Error> {
     let state = AppState::new();
+    let reconnect_notify = Arc::new(Notify::new());
     #[cfg(windows)]
     {
-        oplus_connect_daemon::win_tray::spawn_tray(state.clone());
+        oplus_connect_daemon::win_tray::spawn_tray(state.clone(), reconnect_notify.clone());
         oplus_connect_daemon::win_media_toast::spawn_phone_media_watcher(state.clone());
     }
     #[cfg(unix)]
@@ -101,13 +185,17 @@ async fn main() -> Result<(), Error> {
             })
     });
     let reconnect_state = state.clone();
+    let manual_reconnect = reconnect_notify.clone();
     servers.spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Let listeners and SDP announcer start first.
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         loop {
-            tick.tick().await;
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = manual_reconnect.notified() => {}
+            }
             if !reconnect_state.devices.read().await.is_empty() {
                 continue;
             }
@@ -140,6 +228,53 @@ async fn main() -> Result<(), Error> {
             }
         }
     });
+    if adb_keepalive_secs > 0 {
+        let adb_state = state.clone();
+        servers.spawn(async move {
+            let mut tick =
+                tokio::time::interval(std::time::Duration::from_secs(adb_keepalive_secs));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+            loop {
+                tick.tick().await;
+                let mut candidates: Vec<(String, String)> = Vec::new();
+                {
+                    let devs = adb_state.devices.read().await;
+                    for d in devs.values() {
+                        if d.is_connected
+                            && let Some(ip) = d.ip_address.as_deref()
+                        {
+                            let ip_s = ip.trim().to_string();
+                            if !candidates.iter().any(|(_, c_ip)| c_ip == &ip_s) {
+                                candidates.push((d.device_id.clone(), ip_s));
+                            }
+                        }
+                    }
+                }
+                let cfg = oplus_connect_daemon::adb_bridge::load_or_init_config();
+                for dev in cfg.devices {
+                    if let (Some(id), Some(ip)) = (dev.oppo_device_id, dev.last_ip) {
+                        let ip_s = ip.trim().to_string();
+                        if !candidates.iter().any(|(_, c_ip)| c_ip == &ip_s) {
+                            candidates.push((id, ip_s));
+                        }
+                    }
+                }
+                for (dev_id, ip) in candidates {
+                    let ready = tokio::task::spawn_blocking(move || {
+                        oplus_connect_daemon::adb_bridge::ensure_device_adb_connected(
+                            &dev_id, &ip, false,
+                        )
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if ready {
+                        break;
+                    }
+                }
+            }
+        });
+    }
     servers.spawn(async move {
         ClipboardSync::new(state).run().await;
         Ok(())
