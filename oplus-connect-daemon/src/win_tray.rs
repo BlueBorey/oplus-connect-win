@@ -30,6 +30,7 @@ const ID_OPEN_DIR: usize = 1003;
 const ID_OPEN_LOG: usize = 1004;
 const ID_AUTOSTART: usize = 1005;
 const ID_EXIT: usize = 1006;
+const ID_COPY_LATEST_OTP: usize = 1007;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static TRAY_STATE: OnceLock<AppState> = OnceLock::new();
@@ -118,6 +119,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let s0 = wide(&status_summary());
             let s_reconnect = wide("立即重连手机与 ADB");
             let s_copy = wide("复制最新截图");
+            let latest_otp = crate::win_media_toast::latest_otp();
+            let (otp_label, otp_flag) = match &latest_otp {
+                Some(otp) => (
+                    format!("复制最新验证码 ({} · {})", otp.code, otp.sender),
+                    MF_STRING,
+                ),
+                None => ("复制最新验证码 (暂无)".to_string(), MF_STRING | MF_GRAYED),
+            };
+            let s_copy_otp = wide(&otp_label);
             let s_dir = wide("打开接收目录");
             let s_log = wide("查看运行日志");
             let s_auto = wide("开机自动启动");
@@ -132,6 +142,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             AppendMenuW(menu, MF_STRING, ID_RECONNECT, s_reconnect.as_ptr());
             AppendMenuW(menu, MF_STRING, ID_COPY_LATEST, s_copy.as_ptr());
+            AppendMenuW(menu, otp_flag, ID_COPY_LATEST_OTP, s_copy_otp.as_ptr());
             AppendMenuW(menu, MF_STRING, ID_OPEN_DIR, s_dir.as_ptr());
             AppendMenuW(menu, MF_STRING, ID_OPEN_LOG, s_log.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
@@ -168,6 +179,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     if let Some(p) = crate::win_media_toast::latest_media_path() {
                         std::thread::spawn(move || {
                             crate::win_media_toast::copy_path_to_clipboard(&p)
+                        });
+                    }
+                }
+                ID_COPY_LATEST_OTP => {
+                    if let Some(otp) = crate::win_media_toast::latest_otp() {
+                        std::thread::spawn(move || {
+                            crate::win_media_toast::copy_text_to_clipboard(&otp.code)
                         });
                     }
                 }

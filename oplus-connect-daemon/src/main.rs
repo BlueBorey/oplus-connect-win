@@ -118,6 +118,7 @@ async fn run_daemon(adb_keepalive_secs: u64) -> Result<(), Error> {
     {
         oplus_connect_daemon::win_tray::spawn_tray(state.clone(), reconnect_notify.clone());
         oplus_connect_daemon::win_media_toast::spawn_phone_media_watcher(state.clone());
+        oplus_connect_daemon::win_media_toast::spawn_phone_otp_watcher(state.clone());
     }
     #[cfg(unix)]
     let directory = RuntimeDir::new()?;

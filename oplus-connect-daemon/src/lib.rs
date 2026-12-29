@@ -1,4 +1,5 @@
 pub mod adb_bridge;
+pub mod sms_otp;
 #[cfg(windows)]
 pub mod win_media_toast;
 #[cfg(windows)]
@@ -132,7 +133,7 @@ pub async fn start_daemon_service(
         tokio::spawn(async move {
             let mut servers = servers;
             tokio::select! {
-                _ = &mut shutdown_rx => {}
+                _ = &mut shutdown_rx => {},
                 Some(res) = servers.join_next() => {
                     tracing::warn!("In-process daemon server task exited: {:?}", res);
                 }
