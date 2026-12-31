@@ -190,23 +190,50 @@ async fn run_daemon(adb_keepalive_secs: u64) -> Result<(), Error> {
     servers.spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_cloud_poll: Option<std::time::Instant> = None;
+        let mut last_reverse_attempt: std::collections::HashMap<std::net::Ipv4Addr, std::time::Instant> =
+            std::collections::HashMap::new();
         // Let listeners and SDP announcer start first.
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         loop {
-            tokio::select! {
-                _ = tick.tick() => {}
-                _ = manual_reconnect.notified() => {}
-            }
+            let is_manual = tokio::select! {
+                _ = tick.tick() => false,
+                _ = manual_reconnect.notified() => true,
+            };
             if !reconnect_state.devices.read().await.is_empty() {
                 continue;
             }
             let mut candidates: Vec<(std::net::Ipv4Addr, String)> = Vec::new();
+            let should_poll_cloud = is_manual
+                || last_cloud_poll
+                    .map(|t| t.elapsed() >= std::time::Duration::from_secs(20))
+                    .unwrap_or(true);
+            if should_poll_cloud {
+                last_cloud_poll = Some(std::time::Instant::now());
+                let cloud_peers =
+                    oplus_connect_daemon::cloud_discovery::refresh_cloud_peers(&reconnect_state)
+                        .await;
+                for peer in cloud_peers {
+                    if !candidates.iter().any(|(c_ip, _)| *c_ip == peer.ip) {
+                        candidates.push((peer.ip, peer.pdid));
+                    }
+                }
+            }
             for dev in reconnect_state.list_discovered_devices() {
-                if let Ok(ip) = dev.ip_address.parse::<std::net::Ipv4Addr>() {
+                if let Ok(ip) = dev.ip_address.parse::<std::net::Ipv4Addr>()
+                    && !candidates.iter().any(|(c_ip, _)| *c_ip == ip)
+                {
                     candidates.push((ip, dev.device_id));
                 }
             }
             let cfg = oplus_connect_daemon::adb_bridge::load_or_init_config();
+            let trusted_ids: std::collections::HashSet<String> = cfg
+                .devices
+                .iter()
+                .filter_map(|d| d.oppo_device_id.as_deref())
+                .map(|id| id.trim().to_ascii_uppercase())
+                .filter(|id| !id.is_empty())
+                .collect();
             for dev in cfg.devices {
                 if let (Some(ip_s), Some(id)) = (dev.last_ip, dev.oppo_device_id)
                     && let Ok(ip) = ip_s.trim().parse::<std::net::Ipv4Addr>()
@@ -226,6 +253,29 @@ async fn run_daemon(adb_keepalive_secs: u64) -> Result<(), Error> {
                     reconnect_state.clone(),
                 )
                 .await;
+                if !reconnect_state.devices.read().await.is_empty() {
+                    break;
+                }
+                let norm_id = dev_id.trim().to_ascii_uppercase();
+                let should_reverse = trusted_ids.contains(&norm_id)
+                    && (is_manual
+                        || last_reverse_attempt
+                            .get(&ip)
+                            .map(|t| t.elapsed() >= std::time::Duration::from_secs(120))
+                            .unwrap_or(true));
+                if should_reverse {
+                    last_reverse_attempt.insert(ip, std::time::Instant::now());
+                    let state_rev = reconnect_state.clone();
+                    let rev_id = norm_id;
+                    tokio::spawn(async move {
+                        let _ = oplus_connect_daemon::reverse::connect(
+                            std::net::IpAddr::V4(ip),
+                            rev_id,
+                            state_rev,
+                        )
+                        .await;
+                    });
+                }
             }
         }
     });
@@ -253,6 +303,23 @@ async fn run_daemon(adb_keepalive_secs: u64) -> Result<(), Error> {
                     }
                 }
                 let cfg = oplus_connect_daemon::adb_bridge::load_or_init_config();
+                let trusted_ids: std::collections::HashSet<String> = cfg
+                    .devices
+                    .iter()
+                    .filter_map(|d| d.oppo_device_id.as_deref())
+                    .map(|id| id.trim().to_ascii_uppercase())
+                    .filter(|id| !id.is_empty())
+                    .collect();
+                for dev in adb_state.list_discovered_devices() {
+                    let norm_id = dev.device_id.trim().to_ascii_uppercase();
+                    if !trusted_ids.contains(&norm_id) {
+                        continue;
+                    }
+                    let ip_s = dev.ip_address.trim().to_string();
+                    if !ip_s.is_empty() && !candidates.iter().any(|(_, c_ip)| c_ip == &ip_s) {
+                        candidates.push((norm_id, ip_s));
+                    }
+                }
                 for dev in cfg.devices {
                     if let (Some(id), Some(ip)) = (dev.oppo_device_id, dev.last_ip) {
                         let ip_s = ip.trim().to_string();

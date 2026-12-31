@@ -398,6 +398,17 @@ pub fn local_ip_for(peer_ip: Option<&str>) -> Option<String> {
                 return Some(s.clone());
             }
         }
+        // Cross-subnet peer (e.g. wired Ethernet PC reaching campus Wi-Fi phone):
+        // ask the OS routing table which local IPv4 actually routes to `peer`.
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0")
+            && sock.connect((peer, 10150)).is_ok()
+            && let Ok(std::net::SocketAddr::V4(local)) = sock.local_addr()
+        {
+            let ip = *local.ip();
+            if !ip.is_unspecified() && !ip.is_loopback() && !ip.is_link_local() {
+                return Some(ip.to_string());
+            }
+        }
     }
 
     candidates.first().map(|(_, _, s)| s.clone())

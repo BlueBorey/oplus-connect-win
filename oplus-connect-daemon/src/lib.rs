@@ -1,4 +1,5 @@
 pub mod adb_bridge;
+pub mod cloud_discovery;
 pub mod sms_otp;
 #[cfg(windows)]
 pub mod win_media_toast;
