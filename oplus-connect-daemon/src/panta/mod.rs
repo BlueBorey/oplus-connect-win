@@ -2660,6 +2660,7 @@ async fn run_session<F, Fut>(
     let mut client_fc = 0u64;
     let mut server_rc2 = [0u8; 8];
 
+    let is_client_ksc = params.client_init.is_some();
     if let Some(init) = params.client_init {
         let hs_timeout = std::time::Duration::from_secs(5);
         let offer_body = match read_one_frame(&mut sock, hs_timeout).await {
@@ -2827,6 +2828,7 @@ async fn run_session<F, Fut>(
     // `switchStatus.Notice_ClipBoard == 1`.
     let mut clipboard_enabled = false;
     let mut last_heartbeat = std::time::Instant::now();
+    let session_started = std::time::Instant::now();
     let inject_text = std::env::var("OPLUS_CLIPBOARD_INJECT").ok();
     let inject_session = configured_session("OPLUS_CLIPBOARD_SESSION").unwrap_or(local_session);
     let inject_delay = std::env::var("OPLUS_CLIPBOARD_INJECT_DELAY_SECS")
@@ -3324,15 +3326,37 @@ async fn run_session<F, Fut>(
             info!("panta[{}]: closing session on user request", peer);
             return;
         }
+        if is_client_ksc
+            && !local_session_confirmed
+            && session_started.elapsed() >= std::time::Duration::from_secs(12)
+        {
+            warn!(
+                "panta[{}]: KSC client session did not confirm unite channel within 12s; closing stale session",
+                peer
+            );
+            return;
+        }
         if let Some(peer_id) = peer_device_id
             && local_session_confirmed
             && last_heartbeat.elapsed() >= std::time::Duration::from_secs(5)
         {
             last_heartbeat = std::time::Instant::now();
             let frame = build_data_bus_with(local_session, our_id, peer_id, 0x51, HEARTBEAT_JSON);
-            if let Err(error) = write_frame(&mut sock, &frame).await {
-                warn!("panta[{}]: cannot send heartbeat: {}", peer, error);
-                return;
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                write_frame(&mut sock, &frame),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    warn!("panta[{}]: cannot send heartbeat: {}", peer, error);
+                    return;
+                }
+                Err(_) => {
+                    warn!("panta[{}]: heartbeat write timed out after 10s; closing stalled session", peer);
+                    return;
+                }
             }
         }
         // Poll independently of socket traffic; reads are cancellation-safe.
@@ -3964,7 +3988,7 @@ async fn run_session<F, Fut>(
                                             );
                                             return;
                                         }
-                                        debug!(
+                                        info!(
                                             "panta[{}]: replied to phone DBR HELLO with link info, \
                                                  topic sync, and capability data",
                                             peer
@@ -4129,7 +4153,7 @@ async fn run_session<F, Fut>(
                                                 clipboard_baseline = false;
                                                 clipboard_snapshot = false;
                                             }
-                                            debug!(
+                                            info!(
                                                 "panta[{}]: clipboard channel {}",
                                                 peer,
                                                 if enabled { "enabled" } else { "disabled" }
@@ -4350,7 +4374,7 @@ async fn run_session<F, Fut>(
                         );
                         if confirm.status == 0 && confirm.sessions.contains(&local_session) {
                             local_session_confirmed = true;
-                            debug!(
+                            info!(
                                 "panta[{}]: local unite session={} confirmed",
                                 peer, local_session
                             );

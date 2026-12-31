@@ -135,10 +135,26 @@ async fn run_daemon(adb_keepalive_secs: u64) -> Result<(), Error> {
     if std::env::var("OPLUS_NO_PROBE").as_deref() != Ok("1") {
         probe::initialize_ksc()?;
         for port in [10150u16, 10152, 10155] {
-            control.push(TcpListener::bind(("0.0.0.0", port)).await?);
+            match TcpListener::bind(("0.0.0.0", port)).await {
+                Ok(l) => control.push(l),
+                Err(e) => {
+                    tracing::error!("Failed to bind control TCP port {port}: {e}");
+                    #[cfg(windows)]
+                    oplus_connect_daemon::win_tray::show_port_conflict_error(port, &e);
+                    return Err(e.into());
+                }
+            }
         }
         for port in [46888u16, 46999, 47888, 47999, 48999, 48888] {
-            data.push(TcpListener::bind(("0.0.0.0", port)).await?);
+            match TcpListener::bind(("0.0.0.0", port)).await {
+                Ok(l) => data.push(l),
+                Err(e) => {
+                    tracing::error!("Failed to bind data TCP port {port}: {e}");
+                    #[cfg(windows)]
+                    oplus_connect_daemon::win_tray::show_port_conflict_error(port, &e);
+                    return Err(e.into());
+                }
+            }
         }
     }
     let announcer = discovery::Announcer::new(10150)?;
@@ -191,6 +207,8 @@ async fn run_daemon(adb_keepalive_secs: u64) -> Result<(), Error> {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_cloud_poll: Option<std::time::Instant> = None;
+        let mut last_local_ip: Option<String> =
+            oplus_connect_daemon::net_utils::local_ip_for(Some("114.114.114.114"));
         let mut last_reverse_attempt: std::collections::HashMap<std::net::Ipv4Addr, std::time::Instant> =
             std::collections::HashMap::new();
         // Let listeners and SDP announcer start first.
@@ -200,11 +218,48 @@ async fn run_daemon(adb_keepalive_secs: u64) -> Result<(), Error> {
                 _ = tick.tick() => false,
                 _ = manual_reconnect.notified() => true,
             };
-            if !reconnect_state.devices.read().await.is_empty() {
+            let current_local_ip =
+                oplus_connect_daemon::net_utils::local_ip_for(Some("114.114.114.114"));
+            let ip_changed = current_local_ip.is_some() && current_local_ip != last_local_ip;
+            if ip_changed {
+                info!(
+                    "reconnect: PC local IP changed ({:?} -> {:?}); resetting sessions & reconnecting",
+                    last_local_ip, current_local_ip
+                );
+                last_local_ip = current_local_ip;
+            }
+            let force_reset = is_manual || ip_changed;
+            if force_reset {
+                let active_ids: Vec<String> = reconnect_state
+                    .devices
+                    .read()
+                    .await
+                    .keys()
+                    .cloned()
+                    .collect();
+                if !active_ids.is_empty() {
+                    info!(
+                        "reconnect: {} resetting {} active session(s)",
+                        if is_manual { "manual reconnect" } else { "network change" },
+                        active_ids.len()
+                    );
+                    for id in &active_ids {
+                        reconnect_state.request_disconnect(id).await;
+                    }
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(1800);
+                    while !reconnect_state.devices.read().await.is_empty()
+                        && std::time::Instant::now() < deadline
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                }
+                last_reverse_attempt.clear();
+            } else if !reconnect_state.devices.read().await.is_empty() {
                 continue;
             }
             let mut candidates: Vec<(std::net::Ipv4Addr, String)> = Vec::new();
-            let should_poll_cloud = is_manual
+            let should_poll_cloud = force_reset
                 || last_cloud_poll
                     .map(|t| t.elapsed() >= std::time::Duration::from_secs(20))
                     .unwrap_or(true);
@@ -247,12 +302,24 @@ async fn run_daemon(adb_keepalive_secs: u64) -> Result<(), Error> {
                     break;
                 }
                 let peer = std::net::SocketAddr::new(std::net::IpAddr::V4(ip), 46888);
-                let _ = oplus_connect_daemon::panta::connect_client_ksc(
-                    peer,
-                    &dev_id,
-                    reconnect_state.clone(),
-                )
-                .await;
+                let state_ksc = reconnect_state.clone();
+                let ksc_dev_id = dev_id.clone();
+                let ksc_task = tokio::spawn(async move {
+                    let _ = oplus_connect_daemon::panta::connect_client_ksc(
+                        peer,
+                        &ksc_dev_id,
+                        state_ksc,
+                    )
+                    .await;
+                });
+                let wait_deadline =
+                    std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while std::time::Instant::now() < wait_deadline {
+                    if !reconnect_state.devices.read().await.is_empty() || ksc_task.is_finished() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
                 if !reconnect_state.devices.read().await.is_empty() {
                     break;
                 }

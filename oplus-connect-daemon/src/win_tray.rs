@@ -14,14 +14,16 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DispatchMessageW, GetCursorPos, GetMessageW, HICON, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MSG, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
-    TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSW,
+    DispatchMessageW, GetCursorPos, GetMessageW, HICON, MB_ICONERROR, MB_OK, MF_CHECKED, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MessageBoxW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 
 const WM_TRAY: u32 = WM_APP + 1;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 const TIMER_REFRESH: usize = 1;
 const ID_STATUS: usize = 1000;
 const ID_RECONNECT: usize = 1001;
@@ -61,12 +63,33 @@ fn status_summary() -> String {
         if adb_ep.is_some() {
             return format!("OPLUS Connect · {} ({} · ADB 已就绪)", d.device_name, ip);
         }
-        return format!("OPLUS Connect · {} ({} · ADB 连接中)", d.device_name, ip);
+        return format!("OPLUS Connect · {} ({} · ADB 未就绪)", d.device_name, ip);
+    }
+    if crate::cloud_discovery::cloud_auth_error().is_some() {
+        return "OPLUS Connect · 云端登录态失效，请重登官方 O+Connect".into();
     }
     if let Some(ep) = adb_ep {
         return format!("OPLUS Connect · 等待互联 (ADB {ep})");
     }
     "OPLUS Connect · 等待手机连接".into()
+}
+
+pub fn show_port_conflict_error(port: u16, err: &std::io::Error) {
+    let title = wide("OPLUS Connect 启动失败");
+    let body = wide(&format!(
+        "端口 {} 已被其他程序占用（常见原因：官方 O+Connect 仍在后台运行）。\n\n\
+         请先完全退出官方 O+Connect 或占用该端口的进程，再重新启动 OPLUS Connect。\n\n\
+         详细错误: {}",
+        port, err
+    ));
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            body.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
 }
 
 unsafe fn create_oplus_icon() -> HICON {
@@ -254,6 +277,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 _ => {}
             }
             0
+        }
+        WM_POWERBROADCAST if matches!(wparam, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) => {
+            info!(
+                "win_tray: system resumed from sleep/hibernate (wparam={:#x}); triggering reconnect",
+                wparam
+            );
+            if let Some(notify) = RECONNECT_NOTIFY.get() {
+                notify.notify_one();
+            }
+            if let Some(st) = TRAY_STATE.get() {
+                crate::adb_bridge::trigger_reconnect_now(st);
+            }
+            1
         }
         WM_TIMER if wparam == TIMER_REFRESH => unsafe {
             let mut nid: NOTIFYICONDATAW = std::mem::zeroed();

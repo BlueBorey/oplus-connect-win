@@ -571,9 +571,14 @@ async fn send_sync_identity(
         6, // device type: PC
         model_id,
     );
-    // Match the phone's Sync.key_type. A missing field decodes as zero,
-    // which the encoder leaves absent in the reply.
-    ours.key_type = peer_key_type;
+    // Match the phone's Sync.key_type except OOBKEY (2), which this server
+    // listener does not handle; downgrade 2 -> 1 (UKEY2) so the phone does not
+    // send unhandled MSG_OOBKEY_BUILD and time out after 10s.
+    ours.key_type = if peer_key_type == 2 {
+        1
+    } else {
+        peer_key_type
+    };
     let body = ScpWrapData::new(crate::scp::proto::MSG_SYNC, ours.encode()).encode();
     let mut reply = ScpFrame::new(command, body);
     reply.is_response = is_response;
@@ -991,6 +996,18 @@ async fn handle_frame(
                 peer,
                 reason,
                 hex(&wrap.data)
+            );
+        } else if matches!(
+            wrap.msg_type,
+            crate::scp::proto::MSG_OOBKEY_BUILD
+                | crate::scp::proto::MSG_OOBKEY_PROCESS
+                | crate::scp::proto::MSG_OOBKEY_FINISHED
+        ) {
+            warn!(
+                "probe[{}]: phone sent unhandled OOBKEY msg_type={} ({} bytes)",
+                port,
+                wrap.msg_type,
+                wrap.data.len()
             );
         } else {
             debug!(

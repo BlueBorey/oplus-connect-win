@@ -27,8 +27,65 @@ use std::fs;
 use std::net::Ipv4Addr;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
+
+static CLOUD_AUTH_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+pub fn cloud_auth_error() -> Option<String> {
+    CLOUD_AUTH_ERROR
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.clone())
+}
+
+fn set_cloud_auth_error(err: Option<String>) {
+    let lock = CLOUD_AUTH_ERROR.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = lock.lock() {
+        *g = err;
+    }
+}
+
+fn detect_auth_rejection(resp: &Value) -> Option<String> {
+    let code_str = match resp.get("code") {
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::String(s)) => s.trim().to_string(),
+        _ => return None,
+    };
+    if code_str == "200" || code_str == "0" || code_str.is_empty() {
+        return None;
+    }
+    let msg = resp
+        .get("message")
+        .or_else(|| resp.get("msg"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let msg_lower = msg.to_ascii_lowercase();
+    let is_auth = matches!(
+        code_str.as_str(),
+        "401" | "403" | "1001" | "1002" | "10001" | "20001" | "40001"
+    ) || msg_lower.contains("token")
+        || msg_lower.contains("auth")
+        || msg_lower.contains("login")
+        || msg_lower.contains("expire")
+        || msg_lower.contains("unauthorized")
+        || msg.contains("登录")
+        || msg.contains("过期")
+        || msg.contains("失效");
+    if is_auth {
+        Some(format!(
+            "云端登录态失效 (code={code_str}{})，请打开官方 O+Connect 重新登录",
+            if msg.is_empty() {
+                String::new()
+            } else {
+                format!(", {msg}")
+            }
+        ))
+    } else {
+        None
+    }
+}
 
 const PBKDF2_ITERATIONS: u32 = 10_000;
 const REGISTER_PATH: &str = "/remote-desktop/pc/nsdp/v1/register";
@@ -632,7 +689,14 @@ fn call_nsdp_api(ctx: &CloudContext, path: &str, body_obj: &Value) -> Result<Val
         &headers,
         payload.as_bytes(),
     )?;
-    decrypt_api_response(&raw, &aes_key)
+    let resp = decrypt_api_response(&raw, &aes_key)?;
+    if let Some(auth_err) = detect_auth_rejection(&resp) {
+        warn!("Cloud NSDP auth rejected on {path}: {auth_err}");
+        set_cloud_auth_error(Some(auth_err.clone()));
+        return Err(auth_err);
+    }
+    set_cloud_auth_error(None);
+    Ok(resp)
 }
 
 fn parse_devices_list_response(
@@ -704,6 +768,11 @@ fn parse_devices_list_response(
     peers
 }
 
+fn is_windows_hotspot_ip(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 192 && o[1] == 168 && o[2] == 137
+}
+
 /// Synchronously triggers OPPO Cloud NSDP wake (`register` with `pushToClient: true`)
 /// and fetches live mobile peer IPs (`devices-list`). Safe to run inside
 /// `tokio::task::spawn_blocking`.
@@ -720,7 +789,12 @@ pub fn discover_cloud_peers_blocking(preferred_pdids: &HashSet<String>) -> Vec<C
     };
 
     let route_probe_ip = crate::net_utils::last_lan_peer(Duration::from_secs(86400))
-        .or_else(|| crate::adb_bridge::known_peer_ips().into_iter().next());
+        .filter(|ip| !is_windows_hotspot_ip(*ip))
+        .or_else(|| {
+            crate::adb_bridge::known_peer_ips()
+                .into_iter()
+                .find(|ip| !is_windows_hotspot_ip(*ip))
+        });
     let local_ip = route_probe_ip
         .and_then(|ip| crate::net_utils::local_ip_for(Some(&ip.to_string())))
         .or_else(|| crate::net_utils::local_ip_for(Some("114.114.114.114")))
@@ -821,7 +895,17 @@ pub async fn refresh_cloud_peers(state: &crate::state::AppState) -> Vec<CloudPee
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    if let Some(best) = peers.first() {
+    let preferred_peer = peers
+        .iter()
+        .find(|p| trusted_pdids.contains(&p.pdid))
+        .or_else(|| {
+            if trusted_pdids.is_empty() {
+                peers.iter().find(|p| !is_windows_hotspot_ip(p.ip))
+            } else {
+                None
+            }
+        });
+    if let Some(best) = preferred_peer {
         crate::net_utils::remember_lan_peer(best.ip);
     }
     for peer in &peers {
