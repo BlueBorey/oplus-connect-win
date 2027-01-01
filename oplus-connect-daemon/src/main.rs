@@ -301,6 +301,39 @@ async fn run_daemon(adb_keepalive_secs: u64) -> Result<(), Error> {
                 if !reconnect_state.devices.read().await.is_empty() {
                     break;
                 }
+                let norm_id = dev_id.trim().to_ascii_uppercase();
+                // Tier 1: Zero-click same-account Oobkey auto-connect on 10152.
+                // Brings up full phone-side "Connected" state + OPPO Share + Panta data channel.
+                if trusted_ids.contains(&norm_id) {
+                    match oplus_connect_daemon::reverse::connect_oobkey(
+                        std::net::IpAddr::V4(ip),
+                        oplus_connect_daemon::reverse::REVERSE_SCP_PORT,
+                        norm_id.clone(),
+                        reconnect_state.clone(),
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            info!(
+                                "reconnect: zero-click Oobkey connected to {} ({})",
+                                norm_id, ip
+                            );
+                            break;
+                        }
+                        Err(e) => {
+                            tracing::debug!(
+                                "reconnect: Oobkey auto-connect skipped/failed for {} ({}): {}",
+                                norm_id,
+                                ip,
+                                e
+                            );
+                        }
+                    }
+                }
+                if !reconnect_state.devices.read().await.is_empty() {
+                    break;
+                }
+                // Tier 2: Direct Panta KSC client auto-reconnect on 46888 (data plane fallback).
                 let peer = std::net::SocketAddr::new(std::net::IpAddr::V4(ip), 46888);
                 let state_ksc = reconnect_state.clone();
                 let ksc_dev_id = dev_id.clone();

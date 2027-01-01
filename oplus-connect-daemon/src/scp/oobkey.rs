@@ -34,14 +34,31 @@ use std::path::{Path, PathBuf};
 
 /// One-hour step added for each `ets` field in the handshake.
 pub const ETS_STEP_MS: u64 = 3_600_000;
-/// Official daemon's session-key database (world-readable/writable on macOS).
-const OFFICIAL_NDSF_DB: &str = "/Library/Application Support/O+Connect/ndsf.db";
+
+fn official_ndsf_db_path() -> PathBuf {
+    if let Some(custom) = std::env::var_os("OPLUS_NDSF_DB").filter(|v| !v.is_empty()) {
+        return PathBuf::from(custom);
+    }
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(appdata).join("O+Connect").join("ndsf.db");
+        }
+        PathBuf::from(r"C:\ProgramData\O+Connect\ndsf.db")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/Library/Application Support/O+Connect/ndsf.db")
+    }
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct SessionStore {
     pub peer_key_id: String,
     pub sso_id: String,
     pub session_key_b64: String,
+    #[serde(default)]
+    pub local_key_id: Option<String>,
 }
 
 pub fn store_path() -> PathBuf {
@@ -65,6 +82,14 @@ impl SessionStore {
         Ok(store)
     }
 
+    /// Forces a fresh import from the official `ndsf.db` and updates our local
+    /// `oobkey-session.json` (used when a cached key is rejected/stale).
+    pub fn refresh_from_official() -> io::Result<Self> {
+        let store = Self::import_from_official()?;
+        store.save_to(&store_path())?;
+        Ok(store)
+    }
+
     fn load_from(path: &Path) -> io::Result<Self> {
         let text = std::fs::read_to_string(path)?;
         let store: Self = serde_json::from_str(&text)
@@ -73,11 +98,44 @@ impl SessionStore {
         Ok(store)
     }
 
+    #[cfg(windows)]
     fn import_from_official() -> io::Result<Self> {
+        let db_path = official_ndsf_db_path();
+        if !db_path.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("official ndsf.db not found at {}", db_path.display()),
+            ));
+        }
+        let line = win_sqlite_query_single_text(
+            &db_path,
+            "SELECT session_id || '|' || session_key FROM session_key LIMIT 1;",
+        )?
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no cached Oobkey session in {}", db_path.display()),
+            )
+        })?;
+        let local_key_id = win_sqlite_query_single_text(
+            &db_path,
+            "SELECT key_id FROM user_key_info LIMIT 1;",
+        )
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+        Self::parse_session_row(&line, local_key_id)
+    }
+
+    #[cfg(not(windows))]
+    fn import_from_official() -> io::Result<Self> {
+        let db_path = official_ndsf_db_path();
+        let db_str = db_path.to_string_lossy();
         let output = std::process::Command::new("/usr/bin/sqlite3")
             .args([
                 "-readonly",
-                OFFICIAL_NDSF_DB,
+                db_str.as_ref(),
                 "SELECT session_id || '|' || session_key FROM session_key LIMIT 1;",
             ])
             .output()
@@ -88,14 +146,35 @@ impl SessionStore {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!(
-                    "no cached Oobkey session in {OFFICIAL_NDSF_DB}: {}",
+                    "no cached Oobkey session in {}: {}",
+                    db_path.display(),
                     String::from_utf8_lossy(&output.stderr).trim()
                 ),
             ));
         }
         let text = String::from_utf8_lossy(&output.stdout);
         let line = text.lines().next().unwrap_or("").trim();
-        let (session_id, key) = line.split_once('|').ok_or_else(|| {
+        let local_key_id = std::process::Command::new("/usr/bin/sqlite3")
+            .args([
+                "-readonly",
+                db_str.as_ref(),
+                "SELECT key_id FROM user_key_info LIMIT 1;",
+            ])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .next()
+                    .map(|s| s.trim().to_string())
+            })
+            .filter(|s| !s.is_empty());
+        Self::parse_session_row(line, local_key_id)
+    }
+
+    fn parse_session_row(line: &str, local_key_id: Option<String>) -> io::Result<Self> {
+        let (session_id, key) = line.trim().split_once('|').ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 "ndsf.db session_key row malformed",
@@ -108,6 +187,7 @@ impl SessionStore {
             peer_key_id: peer_key_id.trim().to_string(),
             sso_id: sso_id.trim().to_string(),
             session_key_b64: key.trim().to_string(),
+            local_key_id,
         };
         store.key_bytes()?;
         Ok(store)
@@ -165,11 +245,29 @@ impl SessionStore {
     }
 
     /// Best-effort mirror into the official daemon's `session_key` table so the
-    /// two clients keep the same rotating key. The SQL is piped on stdin so the
-    /// secret never appears in argv.
+    /// two clients keep the same rotating key.
+    #[cfg(windows)]
+    fn sync_official_db(&self) {
+        let db_path = official_ndsf_db_path();
+        if !db_path.is_file() {
+            return;
+        }
+        let session_id = format!("{}-{}", self.peer_key_id, self.sso_id);
+        let sql = format!(
+            "UPDATE session_key SET session_key='{}' WHERE session_id='{}';",
+            self.session_key_b64.replace('\'', "''"),
+            session_id.replace('\'', "''")
+        );
+        if let Err(e) = win_sqlite_exec(&db_path, &sql) {
+            tracing::debug!("oobkey: official ndsf.db sync failed: {e}");
+        }
+    }
+
+    #[cfg(not(windows))]
     fn sync_official_db(&self) {
         use std::io::Write as _;
         use std::process::{Command, Stdio};
+        let db_path = official_ndsf_db_path();
         let session_id = format!("{}-{}", self.peer_key_id, self.sso_id);
         // The directory holding ndsf.db is root-owned and not writable, so a
         // normal rollback journal cannot be created there; journal_mode=MEMORY
@@ -180,7 +278,7 @@ impl SessionStore {
             session_id.replace("'", "''")
         );
         let Ok(mut child) = Command::new("/usr/bin/sqlite3")
-            .arg(OFFICIAL_NDSF_DB)
+            .arg(&db_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -199,6 +297,189 @@ impl SessionStore {
                 );
             }
         }
+    }
+}
+
+#[cfg(windows)]
+fn load_winsqlite3() -> io::Result<windows_sys::Win32::Foundation::HMODULE> {
+    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+    let wide: Vec<u16> = "winsqlite3.dll\0".encode_utf16().collect();
+    let h = unsafe { LoadLibraryW(wide.as_ptr()) };
+    if h.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "winsqlite3.dll unavailable",
+        ));
+    }
+    Ok(h)
+}
+
+#[cfg(windows)]
+fn win_sqlite_query_single_text(db_path: &Path, sql: &str) -> io::Result<Option<String>> {
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+
+    type OpenV2 = unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int;
+    type PrepareV2 = unsafe extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        c_int,
+        *mut *mut c_void,
+        *mut *const c_char,
+    ) -> c_int;
+    type Step = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type ColumnText = unsafe extern "C" fn(*mut c_void, c_int) -> *const c_char;
+    type Finalize = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type Close = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+    let h = load_winsqlite3()?;
+    struct LibGuard(windows_sys::Win32::Foundation::HMODULE);
+    impl Drop for LibGuard {
+        fn drop(&mut self) {
+            unsafe {
+                FreeLibrary(self.0);
+            }
+        }
+    }
+    let _guard = LibGuard(h);
+
+    unsafe {
+        let open_v2: OpenV2 = std::mem::transmute(
+            GetProcAddress(h, b"sqlite3_open_v2\0".as_ptr())
+                .ok_or_else(|| io::Error::other("sqlite3_open_v2 missing"))?,
+        );
+        let prepare_v2: PrepareV2 = std::mem::transmute(
+            GetProcAddress(h, b"sqlite3_prepare_v2\0".as_ptr())
+                .ok_or_else(|| io::Error::other("sqlite3_prepare_v2 missing"))?,
+        );
+        let step: Step = std::mem::transmute(
+            GetProcAddress(h, b"sqlite3_step\0".as_ptr())
+                .ok_or_else(|| io::Error::other("sqlite3_step missing"))?,
+        );
+        let column_text: ColumnText = std::mem::transmute(
+            GetProcAddress(h, b"sqlite3_column_text\0".as_ptr())
+                .ok_or_else(|| io::Error::other("sqlite3_column_text missing"))?,
+        );
+        let finalize: Finalize = std::mem::transmute(
+            GetProcAddress(h, b"sqlite3_finalize\0".as_ptr())
+                .ok_or_else(|| io::Error::other("sqlite3_finalize missing"))?,
+        );
+        let close: Close = std::mem::transmute(
+            GetProcAddress(h, b"sqlite3_close\0".as_ptr())
+                .ok_or_else(|| io::Error::other("sqlite3_close missing"))?,
+        );
+
+        let db_c = CString::new(db_path.to_string_lossy().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid db path"))?;
+        let sql_c = CString::new(sql)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid sql"))?;
+
+        let mut db: *mut c_void = std::ptr::null_mut();
+        // SQLITE_OPEN_READONLY = 1
+        let rc = open_v2(db_c.as_ptr(), &mut db, 1, std::ptr::null());
+        if rc != 0 || db.is_null() {
+            if !db.is_null() {
+                close(db);
+            }
+            return Err(io::Error::other(format!("sqlite3_open_v2 rc={rc}")));
+        }
+        let mut stmt: *mut c_void = std::ptr::null_mut();
+        let rc = prepare_v2(db, sql_c.as_ptr(), -1, &mut stmt, std::ptr::null_mut());
+        if rc != 0 || stmt.is_null() {
+            close(db);
+            return Err(io::Error::other(format!("sqlite3_prepare_v2 rc={rc}")));
+        }
+        let mut out = None;
+        // SQLITE_ROW = 100
+        if step(stmt) == 100 {
+            let ptr = column_text(stmt, 0);
+            if !ptr.is_null() {
+                out = Some(CStr::from_ptr(ptr).to_string_lossy().into_owned());
+            }
+        }
+        finalize(stmt);
+        close(db);
+        Ok(out)
+    }
+}
+
+#[cfg(windows)]
+fn win_sqlite_exec(db_path: &Path, sql: &str) -> io::Result<()> {
+    use std::ffi::{CString, c_char, c_int, c_void};
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+
+    type OpenV2 = unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int;
+    type Exec = unsafe extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        *const c_void,
+        *mut c_void,
+        *mut *mut c_char,
+    ) -> c_int;
+    type Free = unsafe extern "C" fn(*mut c_void);
+    type Close = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+    let h = load_winsqlite3()?;
+    struct LibGuard(windows_sys::Win32::Foundation::HMODULE);
+    impl Drop for LibGuard {
+        fn drop(&mut self) {
+            unsafe {
+                FreeLibrary(self.0);
+            }
+        }
+    }
+    let _guard = LibGuard(h);
+
+    unsafe {
+        let open_v2: OpenV2 = std::mem::transmute(
+            GetProcAddress(h, b"sqlite3_open_v2\0".as_ptr())
+                .ok_or_else(|| io::Error::other("sqlite3_open_v2 missing"))?,
+        );
+        let exec: Exec = std::mem::transmute(
+            GetProcAddress(h, b"sqlite3_exec\0".as_ptr())
+                .ok_or_else(|| io::Error::other("sqlite3_exec missing"))?,
+        );
+        let free: Free = std::mem::transmute(
+            GetProcAddress(h, b"sqlite3_free\0".as_ptr())
+                .ok_or_else(|| io::Error::other("sqlite3_free missing"))?,
+        );
+        let close: Close = std::mem::transmute(
+            GetProcAddress(h, b"sqlite3_close\0".as_ptr())
+                .ok_or_else(|| io::Error::other("sqlite3_close missing"))?,
+        );
+
+        let db_c = CString::new(db_path.to_string_lossy().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid db path"))?;
+        let sql_c = CString::new(sql)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid sql"))?;
+
+        let mut db: *mut c_void = std::ptr::null_mut();
+        // SQLITE_OPEN_READWRITE = 2
+        let rc = open_v2(db_c.as_ptr(), &mut db, 2, std::ptr::null());
+        if rc != 0 || db.is_null() {
+            if !db.is_null() {
+                close(db);
+            }
+            return Err(io::Error::other(format!("sqlite3_open_v2 rw rc={rc}")));
+        }
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let rc = exec(
+            db,
+            sql_c.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            &mut err_ptr,
+        );
+        if !err_ptr.is_null() {
+            free(err_ptr as *mut c_void);
+        }
+        close(db);
+        if rc != 0 {
+            return Err(io::Error::other(format!("sqlite3_exec rc={rc}")));
+        }
+        Ok(())
     }
 }
 

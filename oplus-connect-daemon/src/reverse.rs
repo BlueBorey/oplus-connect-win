@@ -120,6 +120,17 @@ async fn connect_at_mode(
         match connect_inner(addr, &device_id, &state, require_oobkey).await {
             Ok(connected) => connected,
             Err(error) => {
+                if require_oobkey
+                    && matches!(
+                        &error,
+                        ReverseFailure::Local {
+                            code: "oobkey_ets_invalid" | "oobkey_rejected",
+                            ..
+                        }
+                    )
+                {
+                    let _ = SessionStore::refresh_from_official();
+                }
                 let (reason, mut data) = match error {
                     ReverseFailure::Local {
                         code,
@@ -492,7 +503,13 @@ async fn oobkey_client_handshake(
     let (client_salt, client_id) =
         crate::scp::oobkey::new_client_salt_and_id(&store.sso_id).map_err(err)?;
     let ts = crate::scp::oobkey::now_ms();
-    let local_key_id = format!("0_{}", crate::net_utils::pdid().to_uppercase());
+    let local_key_id = store
+        .local_key_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("0_{}", crate::net_utils::pdid().to_uppercase()));
     let client_hello = serde_json::json!({
         "op": 200,
         "type": 0,
