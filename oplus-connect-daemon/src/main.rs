@@ -385,6 +385,8 @@ async fn run_daemon(adb_keepalive_secs: u64) -> Result<(), Error> {
             let mut tick =
                 tokio::time::interval(std::time::Duration::from_secs(adb_keepalive_secs));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut consecutive_failures: u32 = 0;
+            let mut last_cloud_reconcile: Option<std::time::Instant> = None;
             tokio::time::sleep(std::time::Duration::from_secs(6)).await;
             loop {
                 tick.tick().await;
@@ -428,6 +430,8 @@ async fn run_daemon(adb_keepalive_secs: u64) -> Result<(), Error> {
                         }
                     }
                 }
+                let had_candidates = !candidates.is_empty();
+                let mut any_ready = false;
                 for (dev_id, ip) in candidates {
                     let ready = tokio::task::spawn_blocking(move || {
                         oplus_connect_daemon::adb_bridge::ensure_device_adb_connected(
@@ -437,7 +441,61 @@ async fn run_daemon(adb_keepalive_secs: u64) -> Result<(), Error> {
                     .await
                     .unwrap_or(false);
                     if ready {
+                        any_ready = true;
                         break;
+                    }
+                }
+                if any_ready {
+                    consecutive_failures = 0;
+                } else if had_candidates {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    let can_reconcile = last_cloud_reconcile
+                        .map(|t| t.elapsed() >= std::time::Duration::from_secs(60))
+                        .unwrap_or(true);
+                    if consecutive_failures >= 2 && can_reconcile {
+                        last_cloud_reconcile = Some(std::time::Instant::now());
+                        consecutive_failures = 0;
+                        let cloud_peers =
+                            oplus_connect_daemon::cloud_discovery::refresh_cloud_peers(
+                                &adb_state,
+                            )
+                            .await;
+                        let stale_ids: Vec<(String, String, String)> = {
+                            let devs = adb_state.devices.read().await;
+                            let mut stale = Vec::new();
+                            for peer in &cloud_peers {
+                                let norm_pdid = peer.pdid.trim().to_ascii_uppercase();
+                                if !trusted_ids.contains(&norm_pdid) {
+                                    continue;
+                                }
+                                let cloud_ip = peer.ip.to_string();
+                                for d in devs.values() {
+                                    if d.device_id.trim().eq_ignore_ascii_case(&norm_pdid)
+                                        && let Some(cur_ip) = d.ip_address.as_deref()
+                                        && cur_ip.trim() != cloud_ip
+                                    {
+                                        stale.push((
+                                            d.device_id.clone(),
+                                            cur_ip.trim().to_string(),
+                                            cloud_ip.clone(),
+                                        ));
+                                    }
+                                }
+                            }
+                            stale
+                        };
+                        if !stale_ids.is_empty() {
+                            for (dev_id, old_ip, new_ip) in stale_ids {
+                                tracing::warn!(
+                                    "adb_bridge: stale session for {} (connected={}, cloud={}); resetting to trigger auto-reconnect",
+                                    dev_id,
+                                    old_ip,
+                                    new_ip
+                                );
+                                adb_state.request_disconnect(&dev_id).await;
+                            }
+                            adb_state.request_discovery();
+                        }
                     }
                 }
             }
